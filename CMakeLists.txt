@@ -1,17 +1,17 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(rdesk
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "RDesk - remote desktop in C17"
     LANGUAGES C)
 
 if(WIN32)
-    enable_language(RC)   # manifesto (DPI, visual moderno) e informações de versão
+    enable_language(RC)   # manifesto (DPI, visual moderno) e informaÃ§Ãµes de versÃ£o
 endif()
 
-# --- Padrão da linguagem --------------------------------------------------
-# C17 explícito e SEM extensões do compilador (-std=c17, não -std=gnu17):
-# o código fica portável e o compilador avisa quando dependemos de algo não padrão.
+# --- PadrÃ£o da linguagem --------------------------------------------------
+# C17 explÃ­cito e SEM extensÃµes do compilador (-std=c17, nÃ£o -std=gnu17):
+# o cÃ³digo fica portÃ¡vel e o compilador avisa quando dependemos de algo nÃ£o padrÃ£o.
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -20,9 +20,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)   # compile_commands.json para clangd/IDE
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(RdCompilerOptions)
 
-option(RD_BUILD_TESTS "Compilar os testes unitários" ON)
+option(RD_BUILD_TESTS "Compilar os testes unitÃ¡rios" ON)
 
-# --- Camada 1: core (C puro e portável) -----------------------------------
+# --- Camada 1: core (C puro e portÃ¡vel) -----------------------------------
 add_library(rd_core STATIC
     src/core/base/err.c
     src/core/base/arena.c
@@ -30,11 +30,29 @@ add_library(rd_core STATIC
     src/core/base/log.c
     src/core/codec/tiles.c
     src/core/proto/proto.c
+    src/core/trust/known_hosts.c
 )
 target_include_directories(rd_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 rd_target_defaults(rd_core)
 
-# --- Camada 2: plataforma (único lugar com APIs do SO) --------------------
+# --- DependÃªncia: mbedTLS 3.6 LTS (TLS 1.3), cÃ³digo em third_party/ ---------
+# Compilado como alvo prÃ³prio SEM rd_target_defaults: os avisos rÃ­gidos (e o
+# -Werror) valem para o NOSSO cÃ³digo; cÃ³digo de terceiros nÃ£o Ã© nosso para
+# corrigir. Os includes entram como SYSTEM pelo mesmo motivo.
+file(GLOB RD_MBEDTLS_SOURCES CONFIGURE_DEPENDS
+     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/library/*.c")
+add_library(rd_mbedtls STATIC ${RD_MBEDTLS_SOURCES})
+target_include_directories(rd_mbedtls SYSTEM PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls_config")
+target_include_directories(rd_mbedtls PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/library")
+target_compile_definitions(rd_mbedtls PUBLIC "MBEDTLS_USER_CONFIG_FILE=\"rd_mbedtls_user_config.h\"")
+target_compile_options(rd_mbedtls PRIVATE -w)
+if(WIN32)
+    target_link_libraries(rd_mbedtls PUBLIC bcrypt)   # entropia do SO (BCryptGenRandom)
+endif()
+
+# --- Camada 2: plataforma (Ãºnico lugar com APIs do SO) --------------------
 if(WIN32)
     add_library(rd_platform STATIC
         src/platform/win32/thread_win32.c
@@ -42,10 +60,12 @@ if(WIN32)
         src/platform/win32/capture_gdi.c
         src/platform/win32/input_win32.c
         src/platform/win32/compress_win32.c
+        src/platform/win32/fs_win32.c
+        src/platform/win32/secret_win32.c
     )
-    # _WIN32_WINNT=0x0A00: Windows 10+ (o público-alvo), libera APIs modernas.
+    # _WIN32_WINNT=0x0A00: Windows 10+ (o pÃºblico-alvo), libera APIs modernas.
     target_compile_definitions(rd_platform PUBLIC WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-    target_link_libraries(rd_platform PUBLIC ws2_32 cabinet gdi32 user32)
+    target_link_libraries(rd_platform PUBLIC ws2_32 cabinet gdi32 user32 crypt32)
 else()
     add_library(rd_platform STATIC src/platform/posix/thread_posix.c)
     find_package(Threads REQUIRED)
@@ -54,28 +74,39 @@ endif()
 target_link_libraries(rd_platform PUBLIC rd_core)
 rd_target_defaults(rd_platform)
 
-# --- Camada 3: sessão (host/viewer, portável sobre as interfaces) ---------
-# Por enquanto só existe implementação de captura/input/rede para Windows.
+# Camadas 2b, 3 e 4: por enquanto sÃ³ existe implementaÃ§Ã£o de
+# captura/input/rede/arquivos para Windows.
 if(WIN32)
+    # --- Camada 2b: criptografia (TLS 1.3 + identidade) -------------------
+    # Ãšnico lugar que conhece o mbedTLS (PRIVATE): a sessÃ£o sÃ³ vÃª tipos opacos.
+    add_library(rd_crypto STATIC
+        src/crypto/crypto.c
+        src/crypto/identity.c
+        src/crypto/tls.c
+    )
+    target_link_libraries(rd_crypto PUBLIC rd_platform PRIVATE rd_mbedtls)
+    rd_target_defaults(rd_crypto)
+
+    # --- Camada 3: sessÃ£o (host/viewer, portÃ¡vel sobre as interfaces) -----
     add_library(rd_session STATIC
         src/session/msg_io.c
         src/session/host.c
         src/session/viewer.c
     )
-    target_link_libraries(rd_session PUBLIC rd_platform)
+    target_link_libraries(rd_session PUBLIC rd_crypto)
     rd_target_defaults(rd_session)
 
     # --- Camada 4: aplicativo Win32 ---------------------------------------
     add_executable(rdesk WIN32 apps/rdesk/main.c apps/rdesk/rdesk.rc)
     target_include_directories(rdesk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apps/rdesk")
     # UNICODE: as macros do Windows (IDC_ARROW, CreateWindow...) resolvem para
-    # as versões wide (UTF-16), que suportam acentos sem depender da code page.
+    # as versÃµes wide (UTF-16), que suportam acentos sem depender da code page.
     target_compile_definitions(rdesk PRIVATE UNICODE _UNICODE)
     target_link_libraries(rdesk PRIVATE rd_session)
     rd_target_defaults(rdesk)
     if(NOT RD_SANITIZE)
-        # Linkagem estática: o rdesk.exe roda em outro PC sem DLLs extras
-        # (só as do próprio Windows 10/11).
+        # Linkagem estÃ¡tica: o rdesk.exe roda em outro PC sem DLLs extras
+        # (sÃ³ as do prÃ³prio Windows 10/11).
         target_link_options(rdesk PRIVATE -static)
     endif()
 endif()

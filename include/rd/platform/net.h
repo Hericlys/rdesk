@@ -11,6 +11,7 @@
  * recv bloqueado; rd_net_close() só pelo dono, depois do join das threads.
  */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -34,6 +35,19 @@ rd_err rd_net_send_all(rd_socket *s, const void *buf, size_t len);
 rd_err rd_net_recv_all(rd_socket *s, void *buf, size_t len);
 /* 0 = sem limite. */
 rd_err rd_net_set_recv_timeout(rd_socket *s, uint32_t timeout_ms);
+
+/* --- Modo não bloqueante (usado pela camada TLS) ---------------------------
+ * Com o socket não bloqueante, send/recv nunca travam: devolvem
+ * RD_ERR_WOULD_BLOCK e quem chama espera com rd_net_wait(). Assim a camada
+ * TLS consegue soltar o lock enquanto espera dados (ver crypto/tls.c). */
+rd_err rd_net_set_nonblocking(rd_socket *s, bool on);
+/* Envia até len bytes; *sent = quantos foram. RD_ERR_WOULD_BLOCK se nada coube. */
+rd_err rd_net_send_some(rd_socket *s, const void *buf, size_t len, size_t *sent);
+/* Recebe até len bytes; *got > 0 em RD_OK. RD_ERR_CLOSED se o outro lado fechou. */
+rd_err rd_net_recv_some(rd_socket *s, void *buf, size_t len, size_t *got);
+/* Espera o socket ficar legível (ou gravável, se want_write) por até timeout_ms.
+ * RD_OK = pronto (ou com erro pendente, que o próximo send/recv revela). */
+rd_err rd_net_wait(rd_socket *s, bool want_write, uint32_t timeout_ms);
 
 void rd_net_shutdown(rd_socket *s);   /* seguro entre threads */
 void rd_net_close(rd_socket **s);     /* libera e zera *s */

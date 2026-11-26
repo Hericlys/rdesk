@@ -23,6 +23,10 @@ typedef enum rd_err {
     RD_ERR_TIMEOUT,       /* operação excedeu o tempo limite */
     RD_ERR_DENIED,        /* acesso recusado (ex.: usuário negou a conexão) */
     RD_ERR_BUSY,          /* recurso ocupado (ex.: já existe uma sessão) */
+    RD_ERR_WOULD_BLOCK,   /* operação não bloqueante precisa esperar o socket */
+    RD_ERR_NOT_FOUND,     /* arquivo/registro inexistente */
+    RD_ERR_CRYPTO,        /* falha de TLS/criptografia (handshake, chave inválida...) */
+    RD_ERR_UNTRUSTED,     /* identidade do outro lado não foi confirmada pelo usuário */
     RD_ERR_COUNT_         /* sentinela: manter por último */
 } rd_err;
 

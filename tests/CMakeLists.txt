@@ -6,20 +6,24 @@ add_executable(rd_core_tests
     test_misc.c
     test_proto.c
     test_tiles.c
+    test_trust.c
 )
 target_link_libraries(rd_core_tests PRIVATE rd_core rd_platform)
 if(WIN32)
-    target_sources(rd_core_tests PRIVATE test_session.c)
+    target_sources(rd_core_tests PRIVATE test_session.c test_crypto.c)
     target_link_libraries(rd_core_tests PRIVATE rd_session)
 endif()
 rd_target_defaults(rd_core_tests)
 
 # Uma entrada no CTest por suite: uma falha aponta direto o módulo quebrado.
-foreach(suite bytes arena ring misc proto tiles)
+foreach(suite bytes arena ring misc proto tiles trust)
     add_test(NAME core.${suite} COMMAND rd_core_tests ${suite})
 endforeach()
 
 if(WIN32)
+    # Identidade (DPAPI, arquivo temporário) e TLS 1.3 por 127.0.0.1.
+    add_test(NAME core.crypto COMMAND rd_core_tests crypto)
+    set_tests_properties(core.crypto PROPERTIES TIMEOUT 60)
     # Integração real (captura de tela + rede local): precisa de sessão interativa.
     add_test(NAME integration.session COMMAND rd_core_tests session)
     set_tests_properties(integration.session PROPERTIES LABELS integration TIMEOUT 60)

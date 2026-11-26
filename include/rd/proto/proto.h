@@ -23,7 +23,7 @@
 #include "rd/codec/tiles.h"
 
 enum {
-    RD_PROTO_VERSION = 1,
+    RD_PROTO_VERSION = 2,        /* v2 (M2): tudo dentro de TLS 1.3 */
     RD_PROTO_HEADER_SIZE = 8,
     RD_DEFAULT_PORT = 47070
 };

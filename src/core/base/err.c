@@ -16,6 +16,10 @@ static const char *const RD_ERR_STRINGS[] = {
     [RD_ERR_TIMEOUT]      = "timed out",
     [RD_ERR_DENIED]       = "access denied",
     [RD_ERR_BUSY]         = "busy",
+    [RD_ERR_WOULD_BLOCK]  = "would block",
+    [RD_ERR_NOT_FOUND]    = "not found",
+    [RD_ERR_CRYPTO]       = "crypto/TLS failure",
+    [RD_ERR_UNTRUSTED]    = "peer identity not trusted",
 };
 
 _Static_assert(sizeof RD_ERR_STRINGS / sizeof RD_ERR_STRINGS[0] == RD_ERR_COUNT_,

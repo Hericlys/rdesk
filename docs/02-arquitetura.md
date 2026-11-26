@@ -112,11 +112,22 @@ Detalhes:
 
 ## 5. Segurança (requisito, não extra)
 
-- **TLS 1.3** com mbedTLS 3.x ou OpenSSL 3.x.
-- Cada instalação gera um par **Ed25519**. O **ID** do cliente é derivado da impressão
-  digital da chave pública, e o viewer faz *pinning* da chave na primeira conexão (TOFU).
-- **Consentimento explícito:** o host vê um diálogo para aceitar ou recusar e um
-  **indicador visível** durante toda a sessão.
+- **TLS 1.3** com mbedTLS 3.6 LTS (vendorizado em `third_party/mbedtls`), sem
+  fallback para TLS 1.2, com **autenticação mútua**: host e viewer apresentam um
+  certificado autoassinado gerado da própria chave.
+- Cada instalação gera um par **ECDSA P-256** (implementado no M2). O rascunho previa
+  Ed25519, mas o mbedTLS 3.6 não suporta Ed25519 em certificados/TLS. P-256 dá a mesma
+  segurança prática (~128 bits) sem uma segunda biblioteca de cripto. A chave privada
+  fica em `%LOCALAPPDATA%\RDesk\identity.bin`, protegida por **DPAPI** (só o mesmo
+  usuário do Windows nesta máquina consegue abrir).
+- O **ID** é o SHA-256 da chave pública, mostrado como 16 caracteres base32
+  (`XXXX-XXXX-XXXX-XXXX`, 80 bits). Internamente compara-se o hash completo.
+- **TOFU no viewer:** na primeira conexão o usuário confere o ID com a tela do outro
+  PC. Os confirmados ficam em `%LOCALAPPDATA%\RDesk\known_hosts.txt`. Se o mesmo
+  endereço aparecer com outra chave, o viewer mostra um alerta (padrão "Não").
+- **Consentimento explícito:** o host vê um diálogo para aceitar ou recusar, com o ID
+  verificado do viewer, e um **indicador visível** durante toda a sessão. Ordem: TLS
+  → o viewer confirma o host → HELLO → diálogo no host → só então vídeo e input.
 - **Acesso não supervisionado** vem **desligado por padrão**. Quando ligado, a senha é
   guardada com **Argon2id** (libsodium) e as tentativas são limitadas.
 - **Log de auditoria local:** quem conectou, quando e quais canais usou.

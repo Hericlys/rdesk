@@ -1,5 +1,8 @@
-RDesk 0.1 (M1) - teste entre dois PCs Windows 10/11 na mesma rede
+RDesk 0.2 (M2) - teste entre dois PCs Windows 10/11 na mesma rede
 =====================================================================
+
+IMPORTANTE: os dois PCs precisam desta MESMA versão (0.2). A 0.1 (M1) não
+conecta com a 0.2, porque agora tudo é criptografado.
 
 1. Copie o rdesk.exe para os dois computadores (pendrive, rede, etc.).
    Não precisa instalar nada.
@@ -11,22 +14,41 @@ RDesk 0.1 (M1) - teste entre dois PCs Windows 10/11 na mesma rede
    - O Windows SmartScreen pode avisar que o app não é reconhecido
      (o exe não é assinado digitalmente). Clique em "Mais informações"
      > "Executar assim mesmo".
+   - Cada PC mostra um ID, ex.: "ID: 93PB-6EYG-5DVC-MXZR". Ele é criado
+     na primeira execução e não muda depois.
 
 3. No PC que vai SER CONTROLADO, anote o "Endereço deste PC"
-   mostrado na janela (ex.: 192.168.1.68).
+   (ex.: 192.168.1.68) e o ID.
 
 4. No PC que vai CONTROLAR, digite esse IP e clique em "Conectar".
 
-5. No PC controlado, aparece o pedido de acesso. Clique em "Sim".
-   A janela principal fica com o aviso em vermelho
-   "ESTE PC ESTÁ SENDO CONTROLADO" e o botão "Encerrar sessão".
+5. Na PRIMEIRA conexão, o PC que controla mostra "Primeira conexão" com o
+   ID do outro PC. Confira se é EXATAMENTE o ID mostrado na tela do PC
+   controlado e clique em "Sim". Nas próximas vezes ele não pergunta mais.
 
-6. Para terminar: feche a janela do visualizador, ou clique em
+6. No PC controlado, aparece o pedido de acesso, agora com o ID de quem
+   está pedindo. Clique em "Sim". A janela principal fica com o aviso em
+   vermelho "ESTE PC ESTÁ SENDO CONTROLADO" e o botão "Encerrar sessão".
+
+7. Para terminar: feche a janela do visualizador, ou clique em
    "Encerrar sessão" no PC controlado.
+
+Teste da proteção (opcional)
+----------------------------
+- Recuse o ID no passo 5: a conexão é cancelada e o PC controlado nem
+  chega a mostrar o pedido.
+- Para simular "identidade mudou": no PC controlado, feche o RDesk, apague
+  %LOCALAPPDATA%\RDesk\identity.bin e abra de novo (ele ganha um ID novo).
+  Ao conectar de novo pelo mesmo IP, o outro PC mostra o alerta vermelho.
+
+Onde ficam os dados
+-------------------
+%LOCALAPPDATA%\RDesk\identity.bin     chave deste PC (protegida pelo
+                                       Windows: só abre neste usuário/PC)
+%LOCALAPPDATA%\RDesk\known_hosts.txt  IDs já confirmados por você
 
 Limitações conhecidas desta versão de teste
 -------------------------------------------
-- SEM CRIPTOGRAFIA: use apenas na sua rede local (a criptografia é o M2).
 - Só a rede local: não funciona pela internet (servidor/relay é o M4).
 - Só o monitor principal do PC controlado.
 - Janelas executadas como administrador (Gerenciador de Tarefas, UAC)
@@ -37,5 +59,6 @@ Limitações conhecidas desta versão de teste
 - Sem som, área de transferência ou envio de arquivos (M5/M6).
 
 Teste rápido num PC só: abra o rdesk.exe duas vezes. A segunda janela
-avisa que a porta está em uso. Conecte nela ao IP 127.0.0.1 e aceite o
-pedido na primeira janela. Você verá a própria tela "dentro dela mesma".
+avisa que a porta está em uso. Conecte nela ao IP 127.0.0.1, confirme o
+ID (é o mesmo da janela, porque é o mesmo PC) e aceite o pedido na
+primeira janela.

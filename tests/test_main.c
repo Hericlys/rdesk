@@ -3,6 +3,11 @@
 
 #include "rd_test.h"
 
+#ifdef _WIN32
+#include "rd/crypto/crypto.h"
+#include "rd/platform/net.h"
+#endif
+
 typedef const rd_test_case *(*rd_suite_fn)(size_t *count);
 
 typedef struct rd_suite {
@@ -17,7 +22,9 @@ static const rd_suite SUITES[] = {
     { "misc",  rd_tests_misc  },
     { "proto", rd_tests_proto },
     { "tiles", rd_tests_tiles },
+    { "trust", rd_tests_trust },
 #ifdef _WIN32
+    { "crypto",  rd_tests_crypto  },
     { "session", rd_tests_session },
 #endif
 };
@@ -26,6 +33,13 @@ static const rd_suite SUITES[] = {
  * uma entrada por suite, então uma falha aponta direto o módulo. */
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    /* Inicialização global uma vez por processo (como a app faz no WinMain). */
+    if (rd_net_init() != RD_OK || rd_crypto_init() != RD_OK) {
+        fprintf(stderr, "falha ao inicializar rede/cripto\n");
+        return 2;
+    }
+#endif
     const char *only = argc > 1 ? argv[1] : NULL;
     int failed_tests = 0;
     int total = 0;
@@ -47,6 +61,10 @@ int main(int argc, char **argv)
         }
     }
 
+#ifdef _WIN32
+    rd_crypto_cleanup();
+    rd_net_cleanup();
+#endif
     if (total == 0) {
         fprintf(stderr, "nenhum teste encontrado para '%s'\n", only ? only : "");
         return 2;

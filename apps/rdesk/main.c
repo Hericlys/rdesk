@@ -1,15 +1,18 @@
 /*
- * rdesk.exe: interface Win32 do RDesk (M1).
+ * rdesk.exe: interface Win32 do RDesk (M2).
  *
  * Esta é a camada mais externa: só sabe desenhar janelas e repassar eventos.
- * Toda a lógica de rede e vídeo está em rd_session (host/viewer).
+ * Toda a lógica de rede, vídeo e criptografia está em rd_session/rd_crypto.
  *
  * Regra de threads da UI: janelas só são tocadas pela thread da UI. As
  * threads de rede avisam via PostMessage (não bloqueia, não causa deadlock).
+ * Exceção: os diálogos de consentimento/confirmação de ID são MessageBox
+ * SEM janela dona, abertos na própria thread de rede (bloqueiam só ela).
  */
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -18,10 +21,14 @@
 #include <windowsx.h>
 
 #include "rd/base/err.h"
+#include "rd/crypto/crypto.h"
+#include "rd/crypto/identity.h"
+#include "rd/platform/fs.h"
 #include "rd/platform/net.h"
 #include "rd/proto/proto.h"
 #include "rd/session/host.h"
 #include "rd/session/viewer.h"
+#include "rd/trust/known_hosts.h"
 
 #define WM_APP_HOST_EVENT   (WM_APP + 1)
 #define WM_APP_VIEWER_EVENT (WM_APP + 2)
@@ -31,18 +38,26 @@ enum { ID_EDIT_IP = 101, ID_BTN_CONNECT, ID_BTN_END };
 static const wchar_t MAIN_CLASS[] = L"RDeskMain";
 static const wchar_t VIEWER_CLASS[] = L"RDeskViewer";
 
-/* Estado da janela principal: tocado SOMENTE pela thread da UI (exceto
- * `main`, escrito antes de o host existir e nunca mais alterado). */
+/* Estado da janela principal: tocado SOMENTE pela thread da UI, exceto os
+ * campos marcados como "só leitura depois do WinMain" (escritos antes de
+ * qualquer thread de rede existir e nunca mais alterados). */
 typedef struct app_state {
     HINSTANCE inst;
-    HWND main;
-    HWND lbl_ips, lbl_status, btn_end, edit_ip, btn_connect, lbl_footer;
-    HFONT font;
+    HWND main;                       /* só leitura depois do WM_CREATE */
+    HWND lbl_id, lbl_ips, lbl_status, btn_end, edit_ip, btn_connect, lbl_footer;
+    HFONT font, font_id;
     rd_host *host;
     bool session_active;
+    rd_identity *identity;           /* só leitura depois do WinMain */
+    char my_id[RD_ID_STR_SIZE];      /* só leitura depois do WinMain */
+    char known_hosts_path[RD_PATH_MAX];   /* idem */
 } app_state;
 
 static app_state g_app;
+
+/* Protege o arquivo de hosts confiáveis: duas janelas de viewer podem
+ * confirmar IDs ao mesmo tempo, cada uma na sua thread de rede. */
+static SRWLOCK g_trust_lock = SRWLOCK_INIT;
 
 /* ------------------------------------------------------------------------ */
 /* Utilitários                                                              */
@@ -68,24 +83,29 @@ typedef struct host_note {
     rd_host_event ev;
     rd_err err;
     wchar_t peer[RD_NET_ADDR_MAX];
+    wchar_t peer_id[RD_ID_STR_SIZE];
 } host_note;
 
-static bool on_host_consent(void *user, const char *peer)
+static bool on_host_consent(void *user, const char *peer, const char *peer_id)
 {
     (void)user;
-    wchar_t wpeer[RD_NET_ADDR_MAX];
+    wchar_t wpeer[RD_NET_ADDR_MAX], wid[RD_ID_STR_SIZE];
     utf8_to_wide(peer, wpeer, RD_NET_ADDR_MAX);
-    wchar_t msg[320];
+    utf8_to_wide(peer_id, wid, RD_ID_STR_SIZE);
+    wchar_t msg[480];
     swprintf(msg, sizeof msg / sizeof msg[0],
              L"O computador %ls quer VER e CONTROLAR esta tela.\n\n"
-             L"Só aceite se você reconhece esse pedido.\n\nPermitir o acesso?", wpeer);
+             L"ID dele:  %ls\n\n"
+             L"Só aceite se você reconhece esse pedido (o ID aparece na janela do "
+             L"RDesk do outro computador).\n\nPermitir o acesso?", wpeer, wid);
     /* MB_DEFBUTTON2: "Não" é o padrão; um Enter acidental não libera o acesso. */
     int r = MessageBoxW(NULL, msg, L"RDesk — pedido de acesso",
                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND);
     return r == IDYES;
 }
 
-static void on_host_event(void *user, rd_host_event ev, const char *peer, rd_err err)
+static void on_host_event(void *user, rd_host_event ev, const char *peer, const char *peer_id,
+                          rd_err err)
 {
     (void)user;
     host_note *n = malloc(sizeof *n);
@@ -95,6 +115,7 @@ static void on_host_event(void *user, rd_host_event ev, const char *peer, rd_err
     n->ev = ev;
     n->err = err;
     utf8_to_wide(peer, n->peer, RD_NET_ADDR_MAX);
+    utf8_to_wide(peer_id, n->peer_id, RD_ID_STR_SIZE);
     /* Posse de `n` passa para a thread da UI, que libera ao tratar a mensagem.
      * Se o post falhar (janela já destruída), a posse volta para nós. */
     if (!PostMessageW(g_app.main, WM_APP_HOST_EVENT, 0, (LPARAM)n)) {
@@ -119,9 +140,102 @@ static void on_viewer_event(void *user, rd_viewer_event ev, rd_err err)
     PostMessageW((HWND)user, WM_APP_VIEWER_EVENT, (WPARAM)ev, (LPARAM)err);
 }
 
+/* --- Hosts confiáveis (TOFU) ------------------------------------------------
+ * O arquivo é relido a cada verificação: outra janela pode ter acabado de
+ * gravar. O lock cobre só ler/gravar o arquivo, NUNCA o diálogo (que pode
+ * ficar aberto por minutos). */
+
+static rd_known_hosts *trust_load_locked(void)
+{
+    rd_known_hosts *kh = NULL;
+    if (rd_known_hosts_create(&kh) != RD_OK) {
+        return NULL;
+    }
+    uint8_t *text = NULL;
+    size_t len = 0;
+    if (rd_fs_read_file(g_app.known_hosts_path, RD_KH_MAX_FILE, &text, &len) == RD_OK) {
+        rd_known_hosts_parse(kh, (const char *)text, len);
+    }
+    free(text);
+    return kh;
+}
+
+static rd_trust_state trust_check(const char *host, const uint8_t fp[RD_FP_SIZE])
+{
+    AcquireSRWLockExclusive(&g_trust_lock);
+    rd_known_hosts *kh = trust_load_locked();
+    rd_trust_state st = kh ? rd_known_hosts_check(kh, host, fp) : RD_TRUST_NEW;
+    rd_known_hosts_destroy(&kh);
+    ReleaseSRWLockExclusive(&g_trust_lock);
+    return st;
+}
+
+static void trust_remember(const char *host, const uint8_t fp[RD_FP_SIZE])
+{
+    AcquireSRWLockExclusive(&g_trust_lock);
+    rd_known_hosts *kh = trust_load_locked();
+    char *text = NULL;
+    size_t len = 0;
+    if (kh != NULL && rd_known_hosts_trust(kh, host, fp) == RD_OK &&
+        rd_known_hosts_serialize(kh, &text, &len) == RD_OK) {
+        rd_fs_write_file(g_app.known_hosts_path, text, len);   /* falha = pergunta de novo depois */
+    }
+    free(text);
+    rd_known_hosts_destroy(&kh);
+    ReleaseSRWLockExclusive(&g_trust_lock);
+}
+
+/* Roda na THREAD DE REDE do viewer, logo após o handshake TLS. */
+static bool on_viewer_verify(void *user, const char *host, const uint8_t fp[RD_FP_SIZE])
+{
+    (void)user;
+    rd_trust_state st = trust_check(host, fp);
+    if (st == RD_TRUST_KNOWN) {
+        return true;   /* já confirmado antes: conecta direto */
+    }
+
+    char id8[RD_ID_STR_SIZE];
+    rd_fp_to_id(fp, id8);
+    wchar_t wid[RD_ID_STR_SIZE], whost[256];
+    utf8_to_wide(id8, wid, RD_ID_STR_SIZE);
+    utf8_to_wide(host, whost, 256);
+    wchar_t msg[900];
+    UINT icon;
+    if (st == RD_TRUST_NEW) {
+        icon = MB_ICONQUESTION;
+        swprintf(msg, sizeof msg / sizeof msg[0],
+                 L"Primeira conexão com %ls.\n\n"
+                 L"ID apresentado:   %ls\n\n"
+                 L"Confira se é EXATAMENTE o ID mostrado na janela do RDesk no outro "
+                 L"computador. Isso garante que ninguém na rede está se passando por ele.\n\n"
+                 L"O ID confere?", whost, wid);
+    } else {
+        icon = MB_ICONERROR;
+        swprintf(msg, sizeof msg / sizeof msg[0],
+                 L"ATENÇÃO: a identidade de %ls MUDOU desde a última conexão.\n\n"
+                 L"ID apresentado agora:   %ls\n\n"
+                 L"Isso acontece se o RDesk foi reinstalado ou se o IP agora pertence a "
+                 L"outro computador. Mas também pode ser alguém tentando se passar por ele.\n\n"
+                 L"Só continue se você conferiu este ID na tela do outro computador.\n\n"
+                 L"Confiar na nova identidade?", whost, wid);
+    }
+    int r = MessageBoxW(NULL, msg, L"RDesk — confirmar identidade",
+                        MB_YESNO | icon | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND);
+    if (r != IDYES) {
+        return false;
+    }
+    trust_remember(host, fp);
+    return true;
+}
+
 static const wchar_t *viewer_error_text(rd_err err)
 {
     switch (err) {
+    case RD_ERR_UNTRUSTED:
+        return L"Conexão cancelada: a identidade do outro computador não foi confirmada.";
+    case RD_ERR_CRYPTO:
+        return L"Não foi possível estabelecer a conexão segura (TLS 1.3).\n\n"
+               L"Confira se os dois computadores estão com a mesma versão do RDesk.";
     case RD_ERR_DENIED: return L"O outro computador recusou a conexão.";
     case RD_ERR_CLOSED: return L"A sessão foi encerrada pelo outro computador.";
     case RD_ERR_TIMEOUT:
@@ -346,8 +460,8 @@ static void viewer_open(const wchar_t *target)
         return;
     }
     /* A partir daqui a janela é dona de `vw` (libera no WM_DESTROY). */
-    rd_viewer_callbacks cb = { .event = on_viewer_event, .user = hwnd };
-    rd_err err = rd_viewer_start(host8, RD_DEFAULT_PORT, &cb, &vw->v);
+    rd_viewer_callbacks cb = { .event = on_viewer_event, .verify = on_viewer_verify, .user = hwnd };
+    rd_err err = rd_viewer_start(host8, RD_DEFAULT_PORT, g_app.identity, &cb, &vw->v);
     if (err != RD_OK) {
         MessageBoxW(hwnd, viewer_error_text(err), L"RDesk", MB_OK | MB_ICONWARNING);
         DestroyWindow(hwnd);
@@ -385,23 +499,33 @@ static void main_create_controls(HWND hwnd)
     swprintf(line, sizeof line / sizeof line[0], L"Endereço deste PC:  %ls   (porta %d)", ips,
              RD_DEFAULT_PORT);
 
-    make_control(hwnd, L"STATIC", L"ESTE COMPUTADOR", 0, 16, 12, 480, 20, 0);
-    g_app.lbl_ips = make_control(hwnd, L"STATIC", line, 0, 16, 34, 500, 20, 0);
-    g_app.lbl_status = make_control(hwnd, L"STATIC", L"", 0, 16, 58, 360, 40, 0);
-    g_app.btn_end = make_control(hwnd, L"BUTTON", L"Encerrar sessão", WS_TABSTOP | WS_DISABLED,
-                                 384, 60, 132, 28, ID_BTN_END);
+    /* ID em fonte maior e negrito: é o que o outro usuário vai conferir. */
+    g_app.font_id = CreateFontW(-MulDiv(13, dpi, 72), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    wchar_t wid[RD_ID_STR_SIZE], idline[64];
+    utf8_to_wide(g_app.my_id, wid, RD_ID_STR_SIZE);
+    swprintf(idline, sizeof idline / sizeof idline[0], L"ID:  %ls", wid);
 
-    make_control(hwnd, L"STATIC", L"CONTROLAR OUTRO COMPUTADOR", 0, 16, 114, 480, 20, 0);
-    make_control(hwnd, L"STATIC", L"IP do outro PC:", 0, 16, 142, 100, 20, 0);
+    make_control(hwnd, L"STATIC", L"ESTE COMPUTADOR", 0, 16, 12, 480, 20, 0);
+    g_app.lbl_id = make_control(hwnd, L"STATIC", idline, 0, 16, 34, 500, 26, 0);
+    SendMessageW(g_app.lbl_id, WM_SETFONT, (WPARAM)g_app.font_id, TRUE);
+    g_app.lbl_ips = make_control(hwnd, L"STATIC", line, 0, 16, 62, 500, 20, 0);
+    g_app.lbl_status = make_control(hwnd, L"STATIC", L"", 0, 16, 88, 360, 40, 0);
+    g_app.btn_end = make_control(hwnd, L"BUTTON", L"Encerrar sessão", WS_TABSTOP | WS_DISABLED,
+                                 384, 90, 132, 28, ID_BTN_END);
+
+    make_control(hwnd, L"STATIC", L"CONTROLAR OUTRO COMPUTADOR", 0, 16, 144, 480, 20, 0);
+    make_control(hwnd, L"STATIC", L"IP do outro PC:", 0, 16, 172, 100, 20, 0);
     g_app.edit_ip = make_control(hwnd, L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                                 116, 139, 260, 26, ID_EDIT_IP);
+                                 116, 169, 260, 26, ID_EDIT_IP);
     g_app.btn_connect = make_control(hwnd, L"BUTTON", L"Conectar", WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                     384, 138, 132, 28, ID_BTN_CONNECT);
+                                     384, 168, 132, 28, ID_BTN_CONNECT);
     SendMessageW(g_app.edit_ip, EM_SETCUEBANNER, TRUE, (LPARAM)L"ex.: 192.168.1.20");
 
     g_app.lbl_footer = make_control(hwnd, L"STATIC",
-        L"Versão de teste (M1): sem criptografia. Use apenas na sua rede local.",
-        0, 16, 186, 500, 20, 0);
+        L"Conexão criptografada (TLS 1.3). Na 1ª conexão, confira o ID do outro PC.",
+        0, 16, 216, 500, 20, 0);
 }
 
 static void main_set_status(const wchar_t *text)
@@ -416,7 +540,8 @@ static void main_on_host_event(host_note *n)
     switch (n->ev) {
     case RD_HOST_SESSION_STARTED:
         g_app.session_active = true;
-        swprintf(text, sizeof text / sizeof text[0], L"● ESTE PC ESTÁ SENDO CONTROLADO por %ls", n->peer);
+        swprintf(text, sizeof text / sizeof text[0],
+                 L"● ESTE PC ESTÁ SENDO CONTROLADO por %ls\n   (ID %ls)", n->peer, n->peer_id);
         main_set_status(text);
         EnableWindow(g_app.btn_end, TRUE);
         SetWindowTextW(g_app.main, L"RDesk — EM SESSÃO (sendo controlado)");
@@ -495,6 +620,8 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         EnumThreadWindows(GetCurrentThreadId(), close_viewer_cb, 0);
         DeleteObject(g_app.font);
         g_app.font = NULL;
+        DeleteObject(g_app.font_id);
+        g_app.font_id = NULL;
         PostQuitMessage(0);
         return 0;
     default:
@@ -522,14 +649,52 @@ static bool register_classes(HINSTANCE inst)
     return RegisterClassExW(&wc) != 0;
 }
 
+/* Carrega (ou cria, na 1ª execução) a identidade deste PC em %LOCALAPPDATA%\RDesk. */
+static bool app_load_identity(void)
+{
+    char dir[RD_PATH_MAX], id_path[RD_PATH_MAX];
+    if (rd_fs_app_dir(dir, sizeof dir) != RD_OK) {
+        return false;
+    }
+    snprintf(id_path, sizeof id_path, "%s\\identity.bin", dir);
+    snprintf(g_app.known_hosts_path, sizeof g_app.known_hosts_path, "%s\\known_hosts.txt", dir);
+
+    rd_err err = rd_identity_load_or_create(id_path, &g_app.identity);
+    if (err == RD_ERR_CRYPTO) {
+        /* Nunca trocamos a identidade em silêncio: o usuário decide. */
+        int r = MessageBoxW(NULL,
+            L"A identidade deste computador não pôde ser aberta (arquivo corrompido "
+            L"ou criado por outro usuário do Windows).\n\n"
+            L"Criar uma identidade nova? O ID deste PC vai mudar, e quem já se conectou "
+            L"a ele verá um aviso de identidade alterada.",
+            L"RDesk", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        if (r != IDYES || rd_fs_remove(id_path) != RD_OK) {
+            return false;
+        }
+        err = rd_identity_load_or_create(id_path, &g_app.identity);
+    }
+    if (err != RD_OK) {
+        return false;
+    }
+    uint8_t fp[RD_FP_SIZE];
+    rd_identity_fingerprint(g_app.identity, fp);
+    rd_fp_to_id(fp, g_app.my_id);
+    return true;
+}
+
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 {
     (void)prev;
     (void)cmdline;
     g_app.inst = inst;
 
-    if (rd_net_init() != RD_OK || !register_classes(inst)) {
+    if (rd_net_init() != RD_OK || rd_crypto_init() != RD_OK || !register_classes(inst)) {
         MessageBoxW(NULL, L"Falha ao inicializar o RDesk.", L"RDesk", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    if (!app_load_identity()) {
+        MessageBoxW(NULL, L"Não foi possível carregar a identidade deste computador.", L"RDesk",
+                    MB_OK | MB_ICONERROR);
         return 1;
     }
 
@@ -540,13 +705,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     if (hwnd == NULL) {
         return 1;
     }
-    RECT r = { 0, 0, scale_px(hwnd, 532), scale_px(hwnd, 218) };
+    RECT r = { 0, 0, scale_px(hwnd, 532), scale_px(hwnd, 248) };
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0,
                              GetDpiForWindow(hwnd));
     SetWindowPos(hwnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
 
     rd_host_callbacks cb = { .consent = on_host_consent, .event = on_host_event, .user = NULL };
-    rd_err err = rd_host_start(RD_DEFAULT_PORT, &cb, &g_app.host);
+    rd_err err = rd_host_start(RD_DEFAULT_PORT, g_app.identity, &cb, &g_app.host);
     if (err == RD_OK) {
         main_set_status(L"Aguardando conexões.\nVocê sempre precisará aceitar cada pedido.");
     } else if (err == RD_ERR_BUSY) {
@@ -569,6 +734,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    /* Host e viewers já pararam (WM_DESTROY): ninguém mais usa a identidade. */
+    rd_identity_destroy(&g_app.identity);
+    rd_crypto_cleanup();
     rd_net_cleanup();
     return (int)msg.wParam;
 }

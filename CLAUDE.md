@@ -35,7 +35,10 @@ cmake --preset asan;  cmake --build --preset asan;  ctest --preset asan   # ASan
 
 Executável distribuível: `cmake --preset release; cmake --build --preset release` → `build/release/rdesk.exe`
 (linkado estático, só depende de DLLs do Windows 10/11; copiar para `dist/`).
-Camadas: `core` (C puro) → `platform` (APIs do SO) → `session` (host/viewer) → `apps/rdesk` (UI Win32).
+Camadas: `core` (C puro) → `platform` (APIs do SO) → `crypto` (TLS 1.3 + identidade, único que
+conhece o mbedTLS) → `session` (host/viewer) → `apps/rdesk` (UI Win32).
+`third_party/mbedtls` é código de terceiros vendorizado (3.6 LTS): não editar; ajustes de
+configuração ficam em `third_party/mbedtls_config/`.
 O teste `integration.session` abre host+viewer reais em 127.0.0.1 e precisa de sessão interativa.
 
 Os presets ligam `-Werror`: o código precisa compilar sem nenhum aviso. TSan (`tsan`) só no Linux/WSL.

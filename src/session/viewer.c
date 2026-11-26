@@ -6,6 +6,7 @@
 
 #include "msg_io.h"
 #include "rd/codec/tiles.h"
+#include "rd/crypto/tls.h"
 #include "rd/platform/compress.h"
 #include "rd/platform/net.h"
 #include "rd/platform/thread.h"
@@ -14,6 +15,7 @@
 
 enum {
     RD_CONNECT_TIMEOUT_MS = 5000,
+    RD_TLS_HANDSHAKE_MS = 10000,
     /* O host só responde depois que o usuário dele clicar em "Sim". */
     RD_CONSENT_TIMEOUT_MS = 60000,
     RD_HOST_MAX = 256
@@ -22,14 +24,19 @@ enum {
 struct rd_viewer {
     char host[RD_HOST_MAX];
     uint16_t port;
+    const rd_identity *id;          /* emprestada */
     rd_viewer_callbacks cb;
     rd_thread *thread;
     atomic_bool stopping;
 
-    /* send_lock: serializa envios (UI manda input, a thread de rede manda ACK)
-     * e protege o ponteiro `sock`, que nasce na thread de rede. */
-    rd_mutex *send_lock;
-    rd_socket *sock;
+    /*
+     * Conexão: criada pela thread de rede, publicada num ponteiro ATÔMICO e
+     * liberada SÓ por rd_viewer_stop() depois do join. Com isso qualquer thread
+     * pode enviar sem um mutex próprio do viewer: os envios já são
+     * serializados pelo lock interno do TLS (evita lock aninhado).
+     */
+    _Atomic(rd_tls *) tls;
+    atomic_bool ready;              /* host aceitou: input liberado */
 
     /* fb_lock: protege o framebuffer, escrito pela rede e lido pela UI. */
     rd_mutex *fb_lock;
@@ -39,29 +46,39 @@ struct rd_viewer {
 
 static rd_err rd_viewer_send(rd_viewer *v, const uint8_t *buf, size_t len)
 {
-    rd_err err = RD_ERR_CLOSED;
-    rd_mutex_lock(v->send_lock);   /* seção crítica = um send de poucos bytes */
-    if (v->sock != NULL) {
-        err = rd_net_send_all(v->sock, buf, len);
+    rd_tls *t = atomic_load(&v->tls);
+    if (t == NULL || !atomic_load(&v->ready)) {
+        return RD_ERR_CLOSED;   /* antes do "sim" do host nada sai daqui */
     }
-    rd_mutex_unlock(v->send_lock);
-    return err;
+    return rd_tls_send_all(t, buf, len);
 }
 
-static rd_err rd_viewer_handshake(rd_viewer *v, rd_socket *s)
+/* TLS + verificação da chave do host + troca de HELLO. */
+static rd_err rd_viewer_handshake(rd_viewer *v, rd_tls *t)
 {
+    rd_err err = rd_tls_handshake(t, RD_TLS_HANDSHAKE_MS);
+    if (err != RD_OK) {
+        return err;
+    }
+    uint8_t fp[RD_FP_SIZE];
+    rd_tls_peer_fingerprint(t, fp);
+    if (!v->cb.verify(v->cb.user, v->host, fp)) {
+        return RD_ERR_UNTRUSTED;   /* o usuário não confirmou o ID: nem manda o HELLO */
+    }
+    if (atomic_load(&v->stopping)) {
+        return RD_OK;
+    }
+
     uint8_t buf[64];
     size_t len = 0;
     rd_proto_write_hello(&(rd_msg_hello){ RD_PROTO_VERSION, RD_ROLE_VIEWER, RD_VIEWER_CAPS },
                          buf, sizeof buf, &len);
-    rd_err err = rd_viewer_send(v, buf, len);
-    if (err != RD_OK) {
+    if ((err = rd_tls_send_all(t, buf, len)) != RD_OK) {
         return err;
     }
 
-    rd_net_set_recv_timeout(s, RD_CONSENT_TIMEOUT_MS);
     rd_msg_header hdr;
-    err = rd_msg_recv(s, &hdr, buf, sizeof buf);
+    err = rd_msg_recv(t, &hdr, buf, sizeof buf, RD_CONSENT_TIMEOUT_MS);
     if (err != RD_OK) {
         /* O host fecha a conexão sem responder quando o usuário recusa. */
         return err == RD_ERR_CLOSED ? RD_ERR_DENIED : err;
@@ -71,7 +88,6 @@ static rd_err rd_viewer_handshake(rd_viewer *v, rd_socket *s)
         hello.role != RD_ROLE_HOST) {
         return RD_ERR_PROTOCOL;
     }
-    rd_net_set_recv_timeout(s, 0);
     return RD_OK;
 }
 
@@ -150,23 +166,25 @@ static rd_err rd_viewer_run(rd_viewer *v)
     if (err != RD_OK) {
         return err;
     }
-
-    /* Publica o socket sob o lock. Se o stop chegou durante o connect, o
-     * stop já passou pelo lock e não vai fazer shutdown: encerramos aqui. */
-    rd_mutex_lock(v->send_lock);
-    bool stop_now = atomic_load(&v->stopping);
-    if (!stop_now) {
-        v->sock = s;
+    rd_tls *t = NULL;
+    if ((err = rd_tls_create(&s, v->id, RD_TLS_CLIENT, &t)) != RD_OK) {   /* s vira posse do TLS */
+        return err;
     }
-    rd_mutex_unlock(v->send_lock);
-    if (stop_now) {
-        rd_net_close(&s);
+    /*
+     * Publica e DEPOIS confere `stopping`; o stop faz o inverso (marca e depois
+     * lê o ponteiro). Com atômicos seq_cst, pelo menos um dos dois enxerga o
+     * outro: ou o stop vê a conexão e faz shutdown, ou nós vemos o stop e
+     * saímos. Em ambos os casos quem libera é o stop, depois do join.
+     */
+    atomic_store(&v->tls, t);
+    if (atomic_load(&v->stopping)) {
         return RD_OK;
     }
 
-    if ((err = rd_viewer_handshake(v, s)) != RD_OK) {
+    if ((err = rd_viewer_handshake(v, t)) != RD_OK || atomic_load(&v->stopping)) {
         return err;
     }
+    atomic_store(&v->ready, true);
     v->cb.event(v->cb.user, RD_VIEWER_CONNECTED, RD_OK);
 
     rd_compressor *comp = NULL;
@@ -177,7 +195,7 @@ static rd_err rd_viewer_run(rd_viewer *v)
     size_t cap = 0;
     while (!atomic_load(&v->stopping)) {
         rd_msg_header hdr;
-        if ((err = rd_msg_recv_grow(s, &hdr, &buf, &cap)) != RD_OK) {
+        if ((err = rd_msg_recv_grow(t, &hdr, &buf, &cap)) != RD_OK) {
             break;
         }
         if (hdr.type == RD_MSG_SCREEN_INFO) {
@@ -194,22 +212,23 @@ static rd_err rd_viewer_run(rd_viewer *v)
     free(buf);
     buf = NULL;
     rd_compressor_destroy(&comp);
-    return atomic_load(&v->stopping) ? RD_OK : err;
+    return err;
 }
 
 static int rd_viewer_thread(void *arg)
 {
     rd_viewer *v = arg;
     rd_err err = rd_viewer_run(v);
-    v->cb.event(v->cb.user, RD_VIEWER_CLOSED, err);
+    /* Parada pedida pela UI não é erro (nada de "conexão perdida" na tela). */
+    v->cb.event(v->cb.user, RD_VIEWER_CLOSED, atomic_load(&v->stopping) ? RD_OK : err);
     return 0;
 }
 
-rd_err rd_viewer_start(const char *host, uint16_t port, const rd_viewer_callbacks *cb,
-                       rd_viewer **out)
+rd_err rd_viewer_start(const char *host, uint16_t port, const rd_identity *id,
+                       const rd_viewer_callbacks *cb, rd_viewer **out)
 {
-    if (host == NULL || cb == NULL || cb->event == NULL || out == NULL ||
-        strlen(host) >= RD_HOST_MAX) {
+    if (host == NULL || id == NULL || cb == NULL || cb->event == NULL || cb->verify == NULL ||
+        out == NULL || strlen(host) >= RD_HOST_MAX) {
         return RD_ERR_INVALID_ARG;
     }
     *out = NULL;
@@ -219,19 +238,18 @@ rd_err rd_viewer_start(const char *host, uint16_t port, const rd_viewer_callback
     }
     memcpy(v->host, host, strlen(host) + 1);
     v->port = port;
+    v->id = id;
     v->cb = *cb;
     atomic_init(&v->stopping, false);
+    atomic_init(&v->tls, NULL);
+    atomic_init(&v->ready, false);
 
-    rd_err err = rd_mutex_create(&v->send_lock);
-    if (err == RD_OK) {
-        err = rd_mutex_create(&v->fb_lock);
-    }
+    rd_err err = rd_mutex_create(&v->fb_lock);
     if (err == RD_OK) {
         err = rd_thread_create(rd_viewer_thread, v, &v->thread);
     }
     if (err != RD_OK) {
         rd_mutex_destroy(&v->fb_lock);
-        rd_mutex_destroy(&v->send_lock);
         free(v);
         return err;
     }
@@ -247,19 +265,20 @@ void rd_viewer_stop(rd_viewer **viewer)
     rd_viewer *v = *viewer;
     atomic_store(&v->stopping, true);
 
-    rd_mutex_lock(v->send_lock);
-    if (v->sock != NULL) {
-        uint8_t bye[RD_PROTO_HEADER_SIZE];
-        size_t len = 0;
-        rd_proto_write_bye(bye, sizeof bye, &len);
-        rd_net_send_all(v->sock, bye, len);   /* melhor esforço */
-        rd_net_shutdown(v->sock);             /* destrava o recv da thread de rede */
+    rd_tls *t = atomic_load(&v->tls);
+    if (t != NULL) {
+        if (atomic_load(&v->ready)) {
+            uint8_t bye[RD_PROTO_HEADER_SIZE];
+            size_t len = 0;
+            rd_proto_write_bye(bye, sizeof bye, &len);
+            rd_tls_send_all(t, bye, len);   /* melhor esforço */
+        }
+        rd_tls_shutdown(t);                 /* destrava o recv/handshake da thread de rede */
     }
-    rd_mutex_unlock(v->send_lock);
 
     rd_thread_join(&v->thread, NULL);
-    rd_net_close(&v->sock);   /* seguro: nenhuma outra thread usa mais o socket */
-    rd_mutex_destroy(&v->send_lock);
+    t = atomic_exchange(&v->tls, NULL);
+    rd_tls_close(&t);   /* seguro: nenhuma outra thread usa mais a conexão */
     rd_mutex_destroy(&v->fb_lock);
     free(v->fb);
     free(v);

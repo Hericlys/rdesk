@@ -246,6 +246,56 @@ rd_err rd_net_set_recv_timeout(rd_socket *s, uint32_t timeout_ms)
                ? RD_OK : RD_ERR_PLATFORM;
 }
 
+rd_err rd_net_set_nonblocking(rd_socket *s, bool on)
+{
+    if (s == NULL) {
+        return RD_ERR_INVALID_ARG;
+    }
+    return rd_set_nonblocking(s->s, on) == 0 ? RD_OK : RD_ERR_PLATFORM;
+}
+
+rd_err rd_net_send_some(rd_socket *s, const void *buf, size_t len, size_t *sent)
+{
+    *sent = 0;
+    int chunk = len > INT_MAX ? INT_MAX : (int)len;
+    int n = send(s->s, buf, chunk, 0);
+    if (n > 0) {
+        *sent = (size_t)n;
+        return RD_OK;
+    }
+    return (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK) ? RD_ERR_WOULD_BLOCK : RD_ERR_CLOSED;
+}
+
+rd_err rd_net_recv_some(rd_socket *s, void *buf, size_t len, size_t *got)
+{
+    *got = 0;
+    int chunk = len > INT_MAX ? INT_MAX : (int)len;
+    int n = recv(s->s, buf, chunk, 0);
+    if (n > 0) {
+        *got = (size_t)n;
+        return RD_OK;
+    }
+    return (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK) ? RD_ERR_WOULD_BLOCK : RD_ERR_CLOSED;
+}
+
+rd_err rd_net_wait(rd_socket *s, bool want_write, uint32_t timeout_ms)
+{
+    /* O conjunto de exceção também acorda o select quando a conexão cai ou
+     * quando outra thread chama rd_net_shutdown(): ninguém fica preso aqui. */
+    fd_set io, ex;
+    FD_ZERO(&io);
+    FD_ZERO(&ex);
+    FD_SET(s->s, &io);
+    FD_SET(s->s, &ex);
+    struct timeval tv = { .tv_sec = (long)(timeout_ms / 1000u),
+                          .tv_usec = (long)(timeout_ms % 1000u) * 1000L };
+    int n = select(0, want_write ? NULL : &io, want_write ? &io : NULL, &ex, &tv);
+    if (n == 0) {
+        return RD_ERR_TIMEOUT;
+    }
+    return n > 0 ? RD_OK : RD_ERR_PLATFORM;
+}
+
 void rd_net_shutdown(rd_socket *s)
 {
     if (s != NULL) {
