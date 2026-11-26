@@ -1,0 +1,160 @@
+#ifndef RD_PROTO_PROTO_H
+#define RD_PROTO_PROTO_H
+
+/*
+ * Protocolo de sessão RDesk v1 (sem criptografia; TLS entra no M2).
+ *
+ * Toda mensagem = cabeçalho fixo de 8 bytes + payload, tudo little-endian:
+ *
+ *   u8 version | u8 channel | u16 type | u32 length (bytes do payload)
+ *
+ * Regras de segurança do parser (tudo que vem da rede é hostil):
+ *   - length acima de RD_PROTO_MAX_PAYLOAD derruba a conexão;
+ *   - cada decoder exige o tamanho EXATO do payload;
+ *   - tiles são validados contra a resolução atual antes de qualquer cópia.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "rd/base/bytes.h"
+#include "rd/base/err.h"
+#include "rd/codec/tiles.h"
+
+enum {
+    RD_PROTO_VERSION = 1,
+    RD_PROTO_HEADER_SIZE = 8,
+    RD_DEFAULT_PORT = 47070
+};
+
+#define RD_PROTO_MAGIC       0x4B534452u            /* "RDSK" em little-endian */
+#define RD_PROTO_MAX_PAYLOAD (64u * 1024u * 1024u)  /* cabe um frame 4K sem compressão */
+
+typedef enum rd_channel {
+    RD_CH_CONTROL = 0,
+    RD_CH_VIDEO = 1,
+    RD_CH_INPUT = 2
+} rd_channel;
+
+typedef enum rd_msg_type {
+    RD_MSG_HELLO = 1,
+    RD_MSG_SCREEN_INFO = 2,
+    RD_MSG_VIDEO_FRAME = 3,
+    RD_MSG_VIDEO_ACK = 4,
+    RD_MSG_MOUSE = 5,
+    RD_MSG_KEY = 6,
+    RD_MSG_BYE = 7
+} rd_msg_type;
+
+typedef enum rd_role {
+    RD_ROLE_HOST = 1,     /* máquina controlada */
+    RD_ROLE_VIEWER = 2    /* máquina que controla */
+} rd_role;
+
+/* Capacidades negociadas no HELLO (bitset). Uma feature só é usada se os dois lados a anunciam. */
+#define RD_CAP_VIDEO_TILES (1ull << 0)
+#define RD_CAP_INPUT_MOUSE (1ull << 1)
+#define RD_CAP_INPUT_KEY   (1ull << 2)
+
+typedef enum rd_tile_encoding {
+    RD_TILE_RAW = 0,
+    RD_TILE_XPRESS = 1    /* Windows Compression API, algoritmo XPRESS em modo raw */
+} rd_tile_encoding;
+
+typedef enum rd_mouse_action {
+    RD_MOUSE_MOVE = 0,
+    RD_MOUSE_LEFT_DOWN, RD_MOUSE_LEFT_UP,
+    RD_MOUSE_RIGHT_DOWN, RD_MOUSE_RIGHT_UP,
+    RD_MOUSE_MIDDLE_DOWN, RD_MOUSE_MIDDLE_UP,
+    RD_MOUSE_WHEEL,
+    RD_MOUSE_ACTION_COUNT_
+} rd_mouse_action;
+
+#define RD_KEY_FLAG_DOWN     0x01u
+#define RD_KEY_FLAG_EXTENDED 0x02u
+
+typedef struct rd_msg_header {
+    uint8_t version;
+    uint8_t channel;
+    uint16_t type;
+    uint32_t length;
+} rd_msg_header;
+
+typedef struct rd_msg_hello {
+    uint16_t version;
+    uint8_t role;
+    uint64_t caps;
+} rd_msg_hello;
+
+typedef struct rd_msg_screen {
+    uint16_t width;
+    uint16_t height;
+} rd_msg_screen;
+
+typedef struct rd_msg_mouse {
+    uint16_t x, y;      /* em pixels da tela do host */
+    uint8_t action;     /* rd_mouse_action */
+    int16_t wheel;      /* só para RD_MOUSE_WHEEL (múltiplos de 120) */
+} rd_msg_mouse;
+
+typedef struct rd_msg_key {
+    uint16_t scan;      /* scan code: independente do layout de teclado */
+    uint16_t vk;        /* virtual key: fallback quando não há scan code */
+    uint8_t flags;      /* RD_KEY_FLAG_* */
+} rd_msg_key;
+
+/* Visão de um tile dentro de um VIDEO_FRAME recebido (aponta para o buffer da mensagem). */
+typedef struct rd_tile_view {
+    rd_rect rect;
+    uint8_t encoding;
+    uint32_t size;
+    const uint8_t *data;
+} rd_tile_view;
+
+/* --- Cabeçalho ----------------------------------------------------------- */
+void   rd_proto_header_encode(const rd_msg_header *h, uint8_t out[RD_PROTO_HEADER_SIZE]);
+rd_err rd_proto_header_decode(const uint8_t in[RD_PROTO_HEADER_SIZE], rd_msg_header *out);
+
+/* --- Mensagens pequenas: escrevem cabeçalho + payload em buf ---------- */
+rd_err rd_proto_write_hello(const rd_msg_hello *m, uint8_t *buf, size_t cap, size_t *out_len);
+rd_err rd_proto_write_screen(const rd_msg_screen *m, uint8_t *buf, size_t cap, size_t *out_len);
+rd_err rd_proto_write_mouse(const rd_msg_mouse *m, uint8_t *buf, size_t cap, size_t *out_len);
+rd_err rd_proto_write_key(const rd_msg_key *m, uint8_t *buf, size_t cap, size_t *out_len);
+rd_err rd_proto_write_ack(uint32_t frame_id, uint8_t *buf, size_t cap, size_t *out_len);
+rd_err rd_proto_write_bye(uint8_t *buf, size_t cap, size_t *out_len);
+
+/* --- Decoders de payload (sem o cabeçalho) ----------------------------- */
+rd_err rd_proto_read_hello(const uint8_t *p, size_t len, rd_msg_hello *out);
+rd_err rd_proto_read_screen(const uint8_t *p, size_t len, rd_msg_screen *out);
+rd_err rd_proto_read_mouse(const uint8_t *p, size_t len, rd_msg_mouse *out);
+rd_err rd_proto_read_key(const uint8_t *p, size_t len, rd_msg_key *out);
+rd_err rd_proto_read_ack(const uint8_t *p, size_t len, uint32_t *frame_id);
+
+/* --- VIDEO_FRAME: construção incremental, sem cópias extras -------------
+ *
+ *   rd_frame_builder b;
+ *   rd_proto_frame_begin(&b, buf, cap, frame_id);
+ *   uint8_t *dst = rd_proto_frame_tile_reserve(&b, rect, max_bytes);  // escreva até max_bytes
+ *   rd_proto_frame_tile_commit(&b, RD_TILE_XPRESS, bytes_escritos);
+ *   rd_proto_frame_end(&b, &msg_len);   // msg pronta em buf[0..msg_len)
+ */
+typedef struct rd_frame_builder {
+    rd_writer w;
+    size_t tile_pos;     /* início do tile reservado (SIZE_MAX = nenhum) */
+    uint16_t count;
+} rd_frame_builder;
+
+rd_err   rd_proto_frame_begin(rd_frame_builder *b, uint8_t *buf, size_t cap, uint32_t frame_id);
+uint8_t *rd_proto_frame_tile_reserve(rd_frame_builder *b, rd_rect rect, size_t max_bytes);
+rd_err   rd_proto_frame_tile_commit(rd_frame_builder *b, rd_tile_encoding enc, size_t bytes);
+rd_err   rd_proto_frame_end(rd_frame_builder *b, size_t *out_len);
+
+/* Tamanho máximo de um VIDEO_FRAME com `tiles` tiles cobrindo w x h sem compressão. */
+size_t rd_proto_frame_max_size(uint32_t width, uint32_t height);
+
+rd_err rd_proto_frame_read_begin(rd_reader *r, uint32_t *frame_id, uint16_t *count);
+/* Valida o tile contra a tela (screen_w x screen_h) antes de devolvê-lo. */
+rd_err rd_proto_frame_read_tile(rd_reader *r, uint32_t screen_w, uint32_t screen_h, rd_tile_view *out);
+
+#endif /* RD_PROTO_PROTO_H */

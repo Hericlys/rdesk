@@ -1,0 +1,56 @@
+#include <stdio.h>
+#include <string.h>
+
+#include "rd_test.h"
+
+typedef const rd_test_case *(*rd_suite_fn)(size_t *count);
+
+typedef struct rd_suite {
+    const char *name;
+    rd_suite_fn get;
+} rd_suite;
+
+static const rd_suite SUITES[] = {
+    { "bytes", rd_tests_bytes },
+    { "arena", rd_tests_arena },
+    { "ring",  rd_tests_ring  },
+    { "misc",  rd_tests_misc  },
+    { "proto", rd_tests_proto },
+    { "tiles", rd_tests_tiles },
+#ifdef _WIN32
+    { "session", rd_tests_session },
+#endif
+};
+
+/* Uso: rd_core_tests [suite]. Sem argumento, roda todas. O CTest registra
+ * uma entrada por suite, então uma falha aponta direto o módulo. */
+int main(int argc, char **argv)
+{
+    const char *only = argc > 1 ? argv[1] : NULL;
+    int failed_tests = 0;
+    int total = 0;
+
+    for (size_t s = 0; s < sizeof SUITES / sizeof SUITES[0]; s++) {
+        if (only != NULL && strcmp(only, SUITES[s].name) != 0) {
+            continue;
+        }
+        size_t count = 0;
+        const rd_test_case *cases = SUITES[s].get(&count);
+        for (size_t i = 0; i < count; i++) {
+            rd_test_ctx ctx = { .failures = 0 };
+            cases[i].fn(&ctx);
+            total++;
+            printf("[%s] %s.%s\n", ctx.failures ? "FAIL" : " ok ", SUITES[s].name, cases[i].name);
+            if (ctx.failures) {
+                failed_tests++;
+            }
+        }
+    }
+
+    if (total == 0) {
+        fprintf(stderr, "nenhum teste encontrado para '%s'\n", only ? only : "");
+        return 2;
+    }
+    printf("\n%d/%d testes passaram\n", total - failed_tests, total);
+    return failed_tests == 0 ? 0 : 1;
+}

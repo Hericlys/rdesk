@@ -1,0 +1,174 @@
+# Arquitetura proposta — acesso remoto em C17
+
+> Nome provisório: **RDesk** (prefixo de módulo `rd_`). Troque à vontade, mas evite
+> qualquer nome ou ícone parecido com "AnyDesk".
+> Base: os achados de [01-analise-anydesk.md](01-analise-anydesk.md) e as diretrizes de C do [CLAUDE.md](../CLAUDE.md).
+
+## 1. Visão geral
+
+```
+┌────────────── Máquina controlada (host) ───────────────┐          ┌──────── Máquina que controla (viewer) ───────┐
+│ rd_service (SYSTEM, sessão 0)                           │          │ rd_viewer (UI)                               │
+│  • rede: LAN / P2P / relay      • acesso não supervisionado│ TLS 1.3 │  • decodifica vídeo  • renderiza (D3D11)     │
+│  • lança o agente na sessão do usuário (CreateProcessAsUser)│◄──────►│  • captura teclado/mouse e envia             │
+│        ▲ IPC (named pipe)                               │  canais  │                                              │
+│ rd_agent (sessão do usuário)                            │ multiplex│                                              │
+│  • captura (DXGI Desktop Duplication) • encoder H.264   │          │                                              │
+│  • injeta input (SendInput) • clipboard • áudio (WASAPI)│          │                                              │
+└─────────────────────────────────────────────────────────┘          └──────────────────────────────────────────────┘
+                         ▲                                                       ▲
+                         └──────── rd_server (Linux): rendezvous + relay + STUN ──┘
+```
+
+Tudo sai de **um único executável**, com modos `--service`, `--agent` e `--viewer` (como
+o produto analisado faz). Um binário só simplifica a instalação e a atualização. O
+servidor é outro programa.
+
+## 2. Estrutura de diretórios
+
+```
+Clone-Anydesk/
+├─ CMakeLists.txt
+├─ cmake/                    # toolchains, opções de warnings/sanitizers
+├─ include/rd/               # headers PÚBLICOS entre módulos (enxutos)
+├─ src/
+│  ├─ core/                  # C17 portável: sem <windows.h>, sem POSIX
+│  │  ├─ base/               # rd_arena, rd_ring (SPSC), rd_log, rd_err, rd_bytes
+│  │  ├─ proto/              # framing, serialização explícita, capacidades
+│  │  ├─ session/            # máquinas de estado da sessão e dos canais
+│  │  ├─ codec/              # interface de encoder/decoder (vtable)
+│  │  └─ crypto/             # wrappers de TLS/Ed25519/Argon2 (libs externas)
+│  └─ platform/              # tudo que é específico de SO
+│     ├─ win32/              # iocp_loop, capture_dxgi, input, service, agent_spawn,
+│     │                      # ipc_pipe, clipboard, audio_wasapi, mf_h264
+│     └─ posix/              # epoll_loop, sockets (usado pelo servidor e, depois, Linux)
+├─ apps/
+│  ├─ rdesk/                 # main() do cliente: despacha --service/--agent/--viewer
+│  └─ rd_server/             # rendezvous + relay
+├─ tests/                    # unitários do core (rodam com ASan/UBSan; TSan no Linux)
+└─ docs/
+```
+
+**Regra:** `core/` nunca inclui headers de plataforma. A plataforma implementa
+interfaces declaradas em `include/rd/platform/*.h`.
+*Por quê:* assim o core compila e é testado em qualquer SO, inclusive no CI Linux com
+TSan, e portar para Linux/macOS vira só escrever um novo `platform/`.
+
+## 3. Pipeline de vídeo (o caminho quente)
+
+```
+[thread captura] --frame--> ring SPSC --> [thread encoder] --pacotes--> ring SPSC --> [thread rede]
+   DXGI AcquireNextFrame          (N slots pré-alocados)       H.264 (MF/HW)                 IOCP send
+```
+
+- **Uma thread por estágio**, ligadas por *ring buffers* SPSC (um produtor, um
+  consumidor) **lock-free** com `<stdatomic.h>`.
+  *Por quê:* entre dois estágios fixos não existe disputa de lock e a latência fica
+  previsível. Se o ring encher, **descartamos o frame mais antigo**: em acesso remoto,
+  um frame atrasado vale menos que um frame novo.
+- **Posse explícita:** cada slot do ring pertence ao produtor até o `rd_ring_commit()`
+  e ao consumidor até o `rd_ring_release()`. Nenhum `malloc` por frame; os buffers são
+  alocados uma vez em `rd_video_pipeline_create()`.
+- **Codec:**
+  - MVP: diff de tiles + LZ4, sem perdas. Simples de depurar.
+  - Depois: H.264 via **Media Foundation**, com encoder de hardware (NVENC, QSV ou AMF
+    através do MF), e **OpenH264** (BSD) como fallback de software.
+  - Atrás de uma vtable `rd_encoder_ops`, para trocar o codec sem tocar no pipeline.
+- **Recuperação:** pedido de keyframe quando um pacote se perde (`encoder_reset` /
+  `retransmit` no produto analisado).
+
+## 4. Rede
+
+**Ordem de tentativa** (o mesmo modelo do ICE):
+
+1. LAN direta (TCP).
+2. P2P por *UDP hole punching*, com o endereço público informado pelo servidor.
+3. Relay TCP/443.
+
+Detalhes:
+
+- **Descoberta LAN:** anúncio multicast UDP com ID e nome, em intervalo fixo.
+- **Event loop:** IOCP no Windows e epoll no servidor Linux, atrás de `rd_loop_*`. Cada
+  conexão é uma **máquina de estados** explícita (`enum rd_conn_state`). Não usamos
+  callbacks aninhados.
+  *Por quê:* em C, máquina de estados é mais fácil de testar e auditar do que fibers.
+- **Framing**, com cabeçalho de 8 bytes em *little-endian*:
+
+  | Campo | Tamanho |
+  |---|---|
+  | `version` | u8 |
+  | `channel` | u8 |
+  | `type` | u16 |
+  | `length` | u32 |
+
+  - Serialização **byte a byte** (`rd_put_u32le`), **nunca** `memcpy`/cast de `struct`.
+    *Por quê:* evita depender de padding, endianness e alinhamento do compilador, e
+    evita UB por *strict aliasing*.
+  - `length` tem limite máximo por canal. Pacote inválido derruba a sessão: o
+    protocolo é uma superfície de ataque.
+- **Canais:** `CONTROL`, `VIDEO`, `INPUT`, `CLIPBOARD`, `AUDIO`, `FILE`, `TUNNEL`.
+- **Capacidades:** um bitset `uint64_t` trocado no handshake. Uma feature só é
+  habilitada se os dois lados a anunciam.
+
+## 5. Segurança (requisito, não extra)
+
+- **TLS 1.3** com mbedTLS 3.x ou OpenSSL 3.x.
+- Cada instalação gera um par **Ed25519**. O **ID** do cliente é derivado da impressão
+  digital da chave pública, e o viewer faz *pinning* da chave na primeira conexão (TOFU).
+- **Consentimento explícito:** o host vê um diálogo para aceitar ou recusar e um
+  **indicador visível** durante toda a sessão.
+- **Acesso não supervisionado** vem **desligado por padrão**. Quando ligado, a senha é
+  guardada com **Argon2id** (libsodium) e as tentativas são limitadas.
+- **Log de auditoria local:** quem conectou, quando e quais canais usou.
+- **Build:** `/guard:cf`, `/DYNAMICBASE`, `/NXCOMPAT`, `/W4`, sem empacotamento.
+
+O produto analisado tem CFG desligado; nós ligamos.
+
+## 6. Convenções de código (resumo do CLAUDE.md)
+
+```c
+/* include/rd/base/ring.h */
+#ifndef RD_BASE_RING_H
+#define RD_BASE_RING_H
+
+#include <stddef.h>
+#include "rd/base/err.h"
+
+typedef struct rd_ring rd_ring;          /* opaco: layout só no .c */
+
+/* Cria um ring de `slots` blocos de `slot_size` bytes. Posse: o chamador
+ * é dono do ring retornado em *out e deve liberar com rd_ring_destroy(). */
+rd_err rd_ring_create(size_t slots, size_t slot_size, rd_ring **out);
+void   rd_ring_destroy(rd_ring **ring);  /* zera *ring (evita use-after-free) */
+
+#endif /* RD_BASE_RING_H */
+```
+
+- `rd_err` é um `enum` com `RD_OK = 0`, e toda função falível retorna esse tipo.
+  *Por quê:* o erro fica no tipo e não depende de `errno` global.
+- Os pares `*_create` / `*_destroy` recebem `T **` para zerar o ponteiro do chamador.
+- Para utilidades pequenas, `static inline` em vez de macros.
+
+## 7. Roadmap
+
+| Marco | Entrega | Testa |
+|---|---|---|
+| **M0** | CMake, `core/base` (arena, ring, log, err, bytes), testes + ASan/UBSan | infraestrutura |
+| **M1** | LAN sem criptografia: captura DXGI → tiles+LZ4 → TCP → viewer GDI; mouse/teclado de volta | o pipeline inteiro |
+| **M2** | TLS 1.3 + identidade Ed25519 + diálogo de consentimento | segurança básica |
+| **M3** | H.264 via Media Foundation (HW) + viewer D3D11 + keyframe on loss | latência/banda |
+| **M4** | `rd_server`: rendezvous + relay + endereço externo; hole punching | fora da LAN |
+| **M5** | Serviço + agente por sessão (UAC/tela de login), clipboard, transferência de arquivos | uso real |
+| **M6** | Áudio WASAPI, multi-monitor, túnel TCP, qualidade adaptativa | paridade de features |
+
+## 8. Dependências sugeridas
+
+| Uso | Biblioteca | Licença |
+|---|---|---|
+| TLS 1.3 | mbedTLS 3.x (fácil de linkar estático) | Apache-2.0 |
+| Ed25519, Argon2id | libsodium | ISC |
+| Compressão (MVP) | LZ4 | BSD-2 |
+| H.264 software | OpenH264 | BSD-2 |
+| H.264 hardware | Media Foundation (Windows SDK) | sistema |
+
+Evite x264 e FFmpeg com GPL: eles obrigam o projeto inteiro a ser GPL.
