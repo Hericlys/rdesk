@@ -1,10 +1,13 @@
+#pragma code_page(65001)   /* arquivo em UTF-8: acentos nos textos do diálogo */
 #include <winver.h>
+#include <windows.h>
+#include "resource.h"
 
 1 24 "rdesk.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,3,0,0
- PRODUCTVERSION 0,3,0,0
+ FILEVERSION 0,4,0,0
+ PRODUCTVERSION 0,4,0,0
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
 BEGIN
@@ -12,10 +15,10 @@ BEGIN
     BEGIN
         BLOCK "041604B0"
         BEGIN
-            VALUE "FileDescription", "RDesk - acesso remoto (teste M1)"
+            VALUE "FileDescription", "RDesk - acesso remoto"
             VALUE "ProductName", "RDesk"
-            VALUE "FileVersion", "0.3.0"
-            VALUE "ProductVersion", "0.3.0"
+            VALUE "FileVersion", "0.4.0"
+            VALUE "ProductVersion", "0.4.0"
             VALUE "OriginalFilename", "rdesk.exe"
         END
     END
@@ -23,4 +26,21 @@ BEGIN
     BEGIN
         VALUE "Translation", 0x0416, 1200
     END
+END
+
+/* Diálogo "Definir senha" do acesso não supervisionado. As caixas usam
+ * ES_PASSWORD (mostram bolinhas) e a senha é digitada duas vezes. */
+IDD_PASSWORD DIALOGEX 0, 0, 250, 112
+STYLE DS_MODALFRAME | DS_CENTER | DS_SHELLFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "RDesk — senha do acesso não supervisionado"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Com esta senha, outro computador pode controlar este SEM você precisar aceitar. Use uma senha forte e não a compartilhe.",
+          IDC_PW_HINT, 8, 8, 234, 26
+    LTEXT "Nova senha (mín. 8 caracteres):", -1, 8, 40, 110, 10
+    EDITTEXT IDC_PW1, 122, 38, 120, 13, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Repita a senha:", -1, 8, 60, 110, 10
+    EDITTEXT IDC_PW2, 122, 58, 120, 13, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "Salvar", IDOK, 130, 88, 54, 16
+    PUSHBUTTON "Cancelar", IDCANCEL, 188, 88, 54, 16
 END

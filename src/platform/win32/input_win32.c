@@ -2,22 +2,37 @@
 
 #include <windows.h>
 
-rd_err rd_input_mouse(const rd_msg_mouse *m, uint32_t screen_w, uint32_t screen_h)
+/* Pixel do desktop virtual -> escala 0..65535 do SendInput (com arredondamento). */
+static LONG rd_to_absolute(int64_t px, int64_t origin, int64_t size)
 {
-    if (m == NULL || screen_w < 2 || screen_h < 2) {
+    return (LONG)(((px - origin) * 65535 + (size - 1) / 2) / (size - 1));
+}
+
+rd_err rd_input_mouse(const rd_msg_mouse *m, const rd_monitor_info *mon)
+{
+    if (m == NULL || mon == NULL || mon->w < 2 || mon->h < 2) {
         return RD_ERR_INVALID_ARG;
     }
-    /* Coordenadas absolutas no SendInput vão de 0 a 65535 na tela principal,
-     * independente da resolução: convertemos pixel -> escala normalizada. */
-    uint32_t x = m->x < screen_w ? m->x : screen_w - 1;
-    uint32_t y = m->y < screen_h ? m->y : screen_h - 1;
+    /*
+     * Com várias telas, o "desktop virtual" é o retângulo que contém todas
+     * (pode começar em coordenada negativa). MOUSEEVENTF_VIRTUALDESK faz a
+     * escala 0..65535 cobrir esse retângulo inteiro, e não só a tela principal:
+     * assim um clique na tela 2 cai na tela 2.
+     */
+    int64_t vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int64_t vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw < 2 || vh < 2) {
+        return RD_ERR_PLATFORM;
+    }
+    int64_t px = (int64_t)mon->x + (m->x < mon->w ? m->x : mon->w - 1);
+    int64_t py = (int64_t)mon->y + (m->y < mon->h ? m->y : mon->h - 1);
 
     INPUT in;
     ZeroMemory(&in, sizeof in);
     in.type = INPUT_MOUSE;
-    in.mi.dx = (LONG)((x * 65535u) / (screen_w - 1));
-    in.mi.dy = (LONG)((y * 65535u) / (screen_h - 1));
-    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+    in.mi.dx = rd_to_absolute(px, vx, vw);
+    in.mi.dy = rd_to_absolute(py, vy, vh);
+    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
 
     /* Clique e movimento num único INPUT: o clique acontece exatamente na posição enviada. */
     switch ((rd_mouse_action)m->action) {

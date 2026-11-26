@@ -17,7 +17,8 @@
 #include "rd/platform/thread.h"
 #include "rd/proto/proto.h"
 
-#define RD_HOST_CAPS (RD_CAP_VIDEO_TILES | RD_CAP_VIDEO_H264 | RD_CAP_INPUT_MOUSE | RD_CAP_INPUT_KEY)
+#define RD_HOST_CAPS (RD_CAP_VIDEO_TILES | RD_CAP_VIDEO_H264 | RD_CAP_INPUT_MOUSE | \
+                      RD_CAP_INPUT_KEY | RD_CAP_MULTI_MONITOR)
 
 enum {
     RD_FPS = 30,
@@ -30,7 +31,14 @@ enum {
     /* Do fim do TLS até o HELLO: o usuário do viewer pode estar conferindo o
      * nosso ID num diálogo. Passado isso, desistimos da conexão. */
     RD_HELLO_TIMEOUT_MS = 120000,
-    RD_ACCEPT_POLL_MS = 250
+    RD_AUTH_TIMEOUT_MS = 10000,
+    RD_ACCEPT_POLL_MS = 250,
+    RD_MONITOR_POLL_MS = 3000,   /* revarre as telas (monitor plugado/desplugado) */
+    /* Bloqueio por senha errada: 5 erros seguidos -> 60 s, dobrando a cada
+     * novo bloqueio até 15 min. Junto com o PBKDF2 lento, inviabiliza adivinhar. */
+    RD_AUTH_MAX_FAILURES = 5,
+    RD_AUTH_LOCK_MS = 60000,
+    RD_AUTH_LOCK_MAX_MS = 15 * 60000
 };
 
 struct rd_host {
@@ -42,6 +50,10 @@ struct rd_host {
     atomic_bool session_stop;    /* pedido para encerrar só a sessão atual */
     rd_mutex *lock;              /* protege session_tls (só o ponteiro) */
     rd_tls *session_tls;         /* referência emprestada, só para shutdown */
+    /* Bloqueio de senha: só a thread do host mexe (sem sincronização). */
+    unsigned auth_failures;
+    uint32_t auth_lock_ms;
+    uint64_t auth_locked_until;
 };
 
 /* --- Thread de recepção da sessão ---------------------------------------
@@ -50,12 +62,24 @@ struct rd_host {
 typedef struct rd_host_rx {
     rd_tls *tls;
     rd_event *ack;
-    _Atomic uint32_t screen_w;   /* atualizados pela sessão ao mudar resolução */
-    _Atomic uint32_t screen_h;
+    /* Tela transmitida agora (para posicionar o mouse). Escrita pela sessão ao
+     * trocar de tela, lida aqui a cada evento de mouse: mon_lock protege os
+     * 4 campos juntos (um rect "meio velho, meio novo" mandaria o clique para
+     * o lugar errado). Seção crítica = copiar 12 bytes. */
+    rd_mutex *mon_lock;
+    rd_monitor_info mon;
     atomic_bool want_key;        /* o viewer pediu keyframe (decoder perdeu o fio) */
+    atomic_int want_monitor;     /* -1 = nada; senão índice pedido pelo viewer */
     atomic_bool done;
     rd_err err;                  /* escrito só por esta thread; lido após o join */
 } rd_host_rx;
+
+static void rd_rx_set_monitor(rd_host_rx *rx, const rd_monitor_info *mon)
+{
+    rd_mutex_lock(rx->mon_lock);
+    rx->mon = *mon;
+    rd_mutex_unlock(rx->mon_lock);
+}
 
 static int rd_host_rx_thread(void *arg)
 {
@@ -75,7 +99,10 @@ static int rd_host_rx_thread(void *arg)
                 rx->err = err;
                 break;
             }
-            rd_input_mouse(&m, atomic_load(&rx->screen_w), atomic_load(&rx->screen_h));
+            rd_mutex_lock(rx->mon_lock);
+            rd_monitor_info mon = rx->mon;
+            rd_mutex_unlock(rx->mon_lock);
+            rd_input_mouse(&m, &mon);   /* SendInput fora do lock */
         } else if (hdr.type == RD_MSG_KEY) {
             rd_msg_key k;
             if ((err = rd_proto_read_key(buf, hdr.length, &k)) != RD_OK) {
@@ -87,6 +114,13 @@ static int rd_host_rx_thread(void *arg)
             rd_event_set(rx->ack);
         } else if (hdr.type == RD_MSG_KEYFRAME_REQ) {
             atomic_store(&rx->want_key, true);
+        } else if (hdr.type == RD_MSG_MONITOR_SELECT) {
+            uint8_t idx = 0;
+            if ((err = rd_proto_read_monitor_select(buf, hdr.length, &idx)) != RD_OK) {
+                rx->err = err;
+                break;
+            }
+            atomic_store(&rx->want_monitor, (int)idx);   /* a sessão valida o índice */
         } else if (hdr.type == RD_MSG_BYE) {
             rx->err = RD_OK;   /* o viewer encerrou normalmente */
             break;
@@ -222,7 +256,8 @@ static bool rd_session_should_stop(rd_host *h, rd_host_rx *rx)
  * (comprovado pela chave) para mostrar ao usuário. Daqui só sai o próprio
  * handshake: o nosso HELLO vai depois do "sim".
  */
-static rd_err rd_host_greet(rd_tls *t, char peer_id[RD_ID_STR_SIZE], uint64_t *peer_caps)
+static rd_err rd_host_greet(rd_tls *t, char peer_id[RD_ID_STR_SIZE], uint64_t *peer_caps,
+                            char password[RD_MAX_PASSWORD + 1])
 {
     rd_err err = rd_tls_handshake(t, RD_TLS_HANDSHAKE_MS);
     if (err != RD_OK) {
@@ -243,7 +278,61 @@ static rd_err rd_host_greet(rd_tls *t, char peer_id[RD_ID_STR_SIZE], uint64_t *p
         return RD_ERR_PROTOCOL;
     }
     *peer_caps = hello.caps;
-    return RD_OK;
+
+    /* O viewer avisou no HELLO que manda senha: ela vem na mensagem seguinte. */
+    password[0] = '\0';
+    if (hello.caps & RD_CAP_AUTH_PASSWORD) {
+        uint8_t abuf[1 + RD_MAX_PASSWORD];
+        err = rd_msg_recv(t, &hdr, abuf, sizeof abuf, RD_AUTH_TIMEOUT_MS);
+        if (err == RD_OK && (hdr.type != RD_MSG_AUTH ||
+                             rd_proto_read_auth(abuf, hdr.length, password, RD_MAX_PASSWORD + 1) != RD_OK)) {
+            err = RD_ERR_PROTOCOL;
+        }
+        memset(abuf, 0, sizeof abuf);   /* cópia da senha na stack */
+    }
+    return err;
+}
+
+/* Decide o que fazer com a senha recebida, aplicando o bloqueio por tentativas. */
+static rd_auth_status rd_host_check_password(rd_host *h, const char *password)
+{
+    uint64_t now = rd_time_ms();
+    if (now < h->auth_locked_until) {
+        return RD_AUTH_LOCKED;   /* nem calcula o hash: sem custo de CPU durante o bloqueio */
+    }
+    rd_auth_status st = h->cb.auth ? h->cb.auth(h->cb.user, password) : RD_AUTH_DISABLED;
+    if (st == RD_AUTH_OK) {
+        h->auth_failures = 0;
+        h->auth_lock_ms = 0;
+    } else if (st == RD_AUTH_WRONG && ++h->auth_failures >= RD_AUTH_MAX_FAILURES) {
+        h->auth_failures = 0;
+        h->auth_lock_ms = h->auth_lock_ms == 0 ? RD_AUTH_LOCK_MS
+                        : (h->auth_lock_ms * 2 > RD_AUTH_LOCK_MAX_MS ? RD_AUTH_LOCK_MAX_MS
+                                                                       : h->auth_lock_ms * 2);
+        h->auth_locked_until = now + h->auth_lock_ms;
+        rd_log_write(RD_LOG_WARN, "host", "too many wrong passwords: locked for %u s",
+                     (unsigned)(h->auth_lock_ms / 1000));
+    }
+    return st;
+}
+
+/* Lista de telas no formato do protocolo (current = índice transmitido). */
+static void rd_fill_monitors(rd_msg_monitors *m, const rd_monitor_info *mons, size_t n, size_t current)
+{
+    memset(m, 0, sizeof *m);
+    m->count = (uint8_t)n;
+    m->current = (uint8_t)current;
+    memcpy(m->mon, mons, n * sizeof *mons);
+}
+
+static rd_err rd_send_monitors(rd_tls *t, const rd_monitor_info *mons, size_t n, size_t current)
+{
+    rd_msg_monitors m;
+    rd_fill_monitors(&m, mons, n, current);
+    uint8_t buf[2 + RD_PROTO_HEADER_SIZE + RD_MAX_MONITORS * 13];
+    size_t len = 0;
+    rd_err err = rd_proto_write_monitors(&m, buf, sizeof buf, &len);
+    return err == RD_OK ? rd_tls_send_all(t, buf, len) : err;
 }
 
 /* Envia uma mensagem de vídeo e espera o ACK (controle de fluxo): só
@@ -311,13 +400,23 @@ static rd_err rd_host_session(rd_host *h, rd_tls *t, uint64_t peer_caps)
     rd_video_bufs vb = { 0 };
     atomic_init(&rx.done, false);
     atomic_init(&rx.want_key, false);
+    atomic_init(&rx.want_monitor, -1);
     /* H.264 só se o viewer anunciou que decodifica; senão tiles (viewer M2). */
     const bool want_h264 = (peer_caps & RD_CAP_VIDEO_H264) != 0;
+    const bool multi = (peer_caps & RD_CAP_MULTI_MONITOR) != 0;
+    rd_monitor_info mons[RD_MAX_MONITORS];
+    size_t nmon = 0, cur = 0;   /* a captura começa na principal = índice 0 */
 
-    if ((err = rd_capture_create(&cap)) != RD_OK ||
+    if ((err = rd_capture_list_monitors(mons, RD_MAX_MONITORS, &nmon)) != RD_OK ||
+        (err = rd_mutex_create(&rx.mon_lock)) != RD_OK ||
+        (err = rd_capture_create(&cap)) != RD_OK ||
         (err = rd_compressor_create(&comp)) != RD_OK ||
-        (err = rd_event_create(&rx.ack)) != RD_OK ||
-        (err = rd_thread_create(rd_host_rx_thread, &rx, &rx_thread)) != RD_OK) {
+        (err = rd_event_create(&rx.ack)) != RD_OK) {
+        goto cleanup;
+    }
+    rx.mon = mons[0];   /* antes da thread rx existir: sem lock */
+    if ((err = rd_thread_create(rd_host_rx_thread, &rx, &rx_thread)) != RD_OK ||
+        (multi && (err = rd_send_monitors(t, mons, nmon, cur)) != RD_OK)) {
         goto cleanup;
     }
 
@@ -325,8 +424,40 @@ static rd_err rd_host_session(rd_host *h, rd_tls *t, uint64_t peer_caps)
     int settle = 0;
     bool full = true;
     const char *backend = NULL;
+    uint64_t next_scan = rd_time_ms() + RD_MONITOR_POLL_MS;
     while (!rd_session_should_stop(h, &rx)) {
         uint64_t t0 = rd_time_ms();
+
+        /* --- Telas: pedido de troca do viewer ou monitor (des)plugado --- */
+        int want = atomic_exchange(&rx.want_monitor, -1);
+        bool list_changed = false;
+        if (t0 >= next_scan) {
+            rd_monitor_info now[RD_MAX_MONITORS];
+            size_t n = 0;
+            if (rd_capture_list_monitors(now, RD_MAX_MONITORS, &n) == RD_OK &&
+                (n != nmon || memcmp(now, mons, n * sizeof *now) != 0)) {
+                memcpy(mons, now, n * sizeof *now);
+                nmon = n;
+                list_changed = true;
+                if (cur >= nmon) {
+                    want = 0;   /* a tela que víamos sumiu: volta para a principal */
+                }
+            }
+            next_scan = t0 + RD_MONITOR_POLL_MS;
+        }
+        if (want >= 0 && (size_t)want < nmon && ((size_t)want != cur || list_changed)) {
+            cur = (size_t)want;
+            rd_capture_select(cap, &mons[cur]);
+            rd_rx_set_monitor(&rx, &mons[cur]);
+            full = true;   /* imagem nova inteira (keyframe), mesmo se o tamanho for igual */
+            list_changed = true;
+            rd_log_write(RD_LOG_INFO, "host", "monitor %zu: %ux%u at (%d,%d)", cur + 1,
+                         mons[cur].w, mons[cur].h, mons[cur].x, mons[cur].y);
+        }
+        if (list_changed && multi && (err = rd_send_monitors(t, mons, nmon, cur)) != RD_OK) {
+            break;
+        }
+
         rd_frame f;
         if (rd_capture_frame(cap, &f) != RD_OK) {
             rd_sleep_ms(100);   /* ex.: tela do UAC/bloqueio: tenta de novo */
@@ -343,8 +474,6 @@ static rd_err rd_host_session(rd_host *h, rd_tls *t, uint64_t peer_caps)
             }
             /* Em H.264 a imagem tem dimensões pares (corta no máx. 1 pixel). */
             uint32_t sw = vb.enc ? vb.enc_w : f.width, sh = vb.enc ? vb.enc_h : f.height;
-            atomic_store(&rx.screen_w, sw);
-            atomic_store(&rx.screen_h, sh);
             uint8_t msg[16];
             size_t len = 0;
             rd_proto_write_screen(&(rd_msg_screen){ (uint16_t)sw, (uint16_t)sh }, msg, sizeof msg, &len);
@@ -396,6 +525,7 @@ cleanup:
     rd_event_destroy(&rx.ack);
     rd_compressor_destroy(&comp);
     rd_capture_destroy(&cap);
+    rd_mutex_destroy(&rx.mon_lock);
     return err;
 }
 
@@ -426,17 +556,45 @@ static void rd_host_handle(rd_host *h, rd_socket *s, const char *peer)
     }
 
     char peer_id[RD_ID_STR_SIZE] = "";
+    char password[RD_MAX_PASSWORD + 1];
     uint64_t peer_caps = 0;
-    rd_err err = rd_host_greet(t, peer_id, &peer_caps);
+    rd_err err = rd_host_greet(t, peer_id, &peer_caps, password);
     if (err != RD_OK) {
         /* Sem evento para a UI: pode ser só um scanner de portas ou um RDesk antigo. */
         rd_log_write(RD_LOG_INFO, "host", "handshake with %s failed: %s", peer, rd_err_str(err));
-    } else {
-        rd_log_write(RD_LOG_INFO, "host", "connection request from %s (ID %s)", peer, peer_id);
-        if (!h->cb.consent(h->cb.user, peer, peer_id) || atomic_load(&h->stopping)) {
+        memset(password, 0, sizeof password);
+        rd_host_publish(h, NULL);
+        rd_tls_close(&t);
+        return;
+    }
+    rd_log_write(RD_LOG_INFO, "host", "connection request from %s (ID %s)", peer, peer_id);
+
+    /* --- Acesso não supervisionado: senha certa dispensa o pedido de aceite.
+     * O indicador vermelho de sessão continua aparecendo de qualquer forma. */
+    bool unattended = false;
+    if (peer_caps & RD_CAP_AUTH_PASSWORD) {
+        rd_auth_status st = rd_host_check_password(h, password);
+        uint8_t res[RD_PROTO_HEADER_SIZE + 1];
+        size_t res_len = 0;
+        rd_proto_write_auth_result(st, res, sizeof res, &res_len);
+        err = rd_tls_send_all(t, res, res_len);
+        if (st == RD_AUTH_WRONG || st == RD_AUTH_LOCKED) {
+            rd_log_write(RD_LOG_WARN, "host", "%s password from %s",
+                         st == RD_AUTH_WRONG ? "wrong" : "locked-out", peer);
+            h->cb.event(h->cb.user, RD_HOST_AUTH_FAILED, peer, peer_id,
+                        st == RD_AUTH_WRONG ? RD_ERR_AUTH : RD_ERR_LOCKED);
+            err = RD_ERR_AUTH;   /* encerra a conexão abaixo */
+        }
+        unattended = st == RD_AUTH_OK;
+    }
+    memset(password, 0, sizeof password);   /* a senha não fica na memória */
+
+    if (err == RD_OK) {
+        if (!unattended && (!h->cb.consent(h->cb.user, peer, peer_id) || atomic_load(&h->stopping))) {
             h->cb.event(h->cb.user, RD_HOST_REJECTED, peer, peer_id, RD_ERR_DENIED);
         } else {
-            h->cb.event(h->cb.user, RD_HOST_SESSION_STARTED, peer, peer_id, RD_OK);
+            h->cb.event(h->cb.user, unattended ? RD_HOST_SESSION_STARTED_UNATTENDED
+                                               : RD_HOST_SESSION_STARTED, peer, peer_id, RD_OK);
             err = rd_host_session(h, t, peer_caps);
             rd_log_write(RD_LOG_INFO, "host", "session with %s ended: %s", peer, rd_err_str(err));
             h->cb.event(h->cb.user, RD_HOST_SESSION_ENDED, peer, peer_id, err);

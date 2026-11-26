@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -22,16 +23,32 @@ enum { TEST_PORT = 47123 };
 
 typedef struct host_obs {
     bool allow;
+    bool unattended;                  /* acesso não supervisionado ligado? */
     char expect_id[RD_ID_STR_SIZE];   /* ID do viewer que o host deve mostrar */
     atomic_int consents, started, ended, rejected, id_mismatch;
+    atomic_int auth_calls, started_unattended, auth_failed;
 } host_obs;
 
 typedef struct viewer_obs {
     bool trust;
     uint8_t expect_fp[RD_FP_SIZE];    /* chave que o viewer deve ver no host */
-    atomic_int connected, frames, closed, verifies, fp_mismatch;
+    atomic_int connected, frames, closed, verifies, fp_mismatch, monitors, resized;
     atomic_int close_err;
 } viewer_obs;
+
+static const char GOOD_PW[] = "senha-de-teste-123";
+
+/* Política do "app" de teste: confere com uma senha fixa (comparação simples
+ * aqui; o hash PBKDF2 tem teste próprio em test_crypto.c). */
+static rd_auth_status auth_cb(void *user, const char *password)
+{
+    host_obs *o = user;
+    atomic_fetch_add(&o->auth_calls, 1);
+    if (!o->unattended) {
+        return RD_AUTH_DISABLED;
+    }
+    return strcmp(password, GOOD_PW) == 0 ? RD_AUTH_OK : RD_AUTH_WRONG;
+}
 
 static bool consent_cb(void *user, const char *peer, const char *peer_id)
 {
@@ -56,13 +73,21 @@ static void host_cb(void *user, rd_host_event ev, const char *peer, const char *
         atomic_fetch_add(&o->ended, 1);
     } else if (ev == RD_HOST_REJECTED) {
         atomic_fetch_add(&o->rejected, 1);
+    } else if (ev == RD_HOST_SESSION_STARTED_UNATTENDED) {
+        atomic_fetch_add(&o->started_unattended, 1);
+    } else if (ev == RD_HOST_AUTH_FAILED) {
+        atomic_fetch_add(&o->auth_failed, 1);
     }
 }
 
 static void viewer_cb(void *user, rd_viewer_event ev, rd_err err)
 {
     viewer_obs *o = user;
-    if (ev == RD_VIEWER_CONNECTED) {
+    if (ev == RD_VIEWER_MONITORS) {
+        atomic_fetch_add(&o->monitors, 1);
+    } else if (ev == RD_VIEWER_RESIZED) {
+        atomic_fetch_add(&o->resized, 1);
+    } else if (ev == RD_VIEWER_CONNECTED) {
         atomic_fetch_add(&o->connected, 1);
     } else if (ev == RD_VIEWER_FRAME) {
         atomic_fetch_add(&o->frames, 1);
@@ -128,10 +153,10 @@ static void run_loopback(rd_test_ctx *ctx, bool expect_h264)
     rd_viewer *viewer = NULL;
     RD_REQUIRE(ctx, pair_init(&p, &ho, &vo));
 
-    rd_host_callbacks hcb = { consent_cb, host_cb, &ho };
+    rd_host_callbacks hcb = { .consent = consent_cb, .event = host_cb, .auth = auth_cb, .user = &ho };
     RD_REQUIRE(ctx, rd_host_start(TEST_PORT, p.host_id, &hcb, &host) == RD_OK);
-    rd_viewer_callbacks vcb = { viewer_cb, verify_cb, &vo };
-    RD_REQUIRE(ctx, rd_viewer_start("127.0.0.1", TEST_PORT, p.viewer_id, &vcb, &viewer) == RD_OK);
+    rd_viewer_callbacks vcb = { .event = viewer_cb, .verify = verify_cb, .user = &vo };
+    RD_REQUIRE(ctx, rd_viewer_start("127.0.0.1", TEST_PORT, p.viewer_id, NULL, &vcb, &viewer) == RD_OK);
 
     /* Pelo menos o frame inicial (tela inteira). Os seguintes só chegam se a
      * tela mudar: o host não envia nada quando nada mudou (economia de banda). */
@@ -184,10 +209,10 @@ static void test_rejected_connection(rd_test_ctx *ctx)
     rd_viewer *viewer = NULL;
     RD_REQUIRE(ctx, pair_init(&p, &ho, &vo));
 
-    rd_host_callbacks hcb = { consent_cb, host_cb, &ho };
+    rd_host_callbacks hcb = { .consent = consent_cb, .event = host_cb, .auth = auth_cb, .user = &ho };
     RD_REQUIRE(ctx, rd_host_start(TEST_PORT, p.host_id, &hcb, &host) == RD_OK);
-    rd_viewer_callbacks vcb = { viewer_cb, verify_cb, &vo };
-    RD_REQUIRE(ctx, rd_viewer_start("127.0.0.1", TEST_PORT, p.viewer_id, &vcb, &viewer) == RD_OK);
+    rd_viewer_callbacks vcb = { .event = viewer_cb, .verify = verify_cb, .user = &vo };
+    RD_REQUIRE(ctx, rd_viewer_start("127.0.0.1", TEST_PORT, p.viewer_id, NULL, &vcb, &viewer) == RD_OK);
 
     RD_CHECK(ctx, wait_for(&vo.closed, 1, 10000));
     RD_CHECK(ctx, atomic_load(&vo.close_err) == RD_ERR_DENIED);
@@ -211,10 +236,10 @@ static void test_untrusted_host(rd_test_ctx *ctx)
     rd_viewer *viewer = NULL;
     RD_REQUIRE(ctx, pair_init(&p, &ho, &vo));
 
-    rd_host_callbacks hcb = { consent_cb, host_cb, &ho };
+    rd_host_callbacks hcb = { .consent = consent_cb, .event = host_cb, .auth = auth_cb, .user = &ho };
     RD_REQUIRE(ctx, rd_host_start(TEST_PORT, p.host_id, &hcb, &host) == RD_OK);
-    rd_viewer_callbacks vcb = { viewer_cb, verify_cb, &vo };
-    RD_REQUIRE(ctx, rd_viewer_start("127.0.0.1", TEST_PORT, p.viewer_id, &vcb, &viewer) == RD_OK);
+    rd_viewer_callbacks vcb = { .event = viewer_cb, .verify = verify_cb, .user = &vo };
+    RD_REQUIRE(ctx, rd_viewer_start("127.0.0.1", TEST_PORT, p.viewer_id, NULL, &vcb, &viewer) == RD_OK);
 
     RD_CHECK(ctx, wait_for(&vo.closed, 1, 10000));
     RD_CHECK(ctx, atomic_load(&vo.close_err) == RD_ERR_UNTRUSTED);
@@ -222,6 +247,132 @@ static void test_untrusted_host(rd_test_ctx *ctx)
     rd_viewer_stop(&viewer);
     rd_sleep_ms(200);   /* dá tempo de o host processar o fechamento */
     RD_CHECK(ctx, atomic_load(&ho.consents) == 0);   /* nenhum diálogo apareceu no host */
+    rd_host_stop(&host);
+    pair_free(&p);
+}
+
+/* Uma conexão com senha; devolve o erro de fechamento (ou RD_OK se conectou). */
+static rd_err run_password(rd_test_ctx *ctx, host_obs *ho, rd_host *host, const pair *p,
+                           const char *password, bool *connected)
+{
+    viewer_obs vo = { .trust = true };
+    rd_identity_fingerprint(p->host_id, vo.expect_fp);
+    rd_viewer *viewer = NULL;
+    rd_viewer_callbacks vcb = { .event = viewer_cb, .verify = verify_cb, .user = &vo };
+    (void)host;
+    (void)ho;
+    if (!RD_CHECK(ctx, rd_viewer_start("127.0.0.1", TEST_PORT, p->viewer_id, password, &vcb,
+                                       &viewer) == RD_OK)) {
+        return RD_ERR_PLATFORM;
+    }
+    /* Espera conectar (frame) ou fechar, o que vier primeiro. */
+    uint64_t deadline = rd_time_ms() + 10000;
+    while (atomic_load(&vo.frames) == 0 && atomic_load(&vo.closed) == 0 && rd_time_ms() < deadline) {
+        rd_sleep_ms(10);
+    }
+    *connected = atomic_load(&vo.frames) > 0;
+    rd_err err = atomic_load(&vo.closed) ? (rd_err)atomic_load(&vo.close_err) : RD_OK;
+    rd_viewer_stop(&viewer);
+    return err;
+}
+
+static void test_unattended_password(rd_test_ctx *ctx)
+{
+    host_obs ho = { .allow = false, .unattended = true };   /* allow=false: o aceite NÃO pode ser usado */
+    viewer_obs dummy = { 0 };
+    pair p = { 0 };
+    rd_host *host = NULL;
+    RD_REQUIRE(ctx, pair_init(&p, &ho, &dummy));
+    rd_host_callbacks hcb = { .consent = consent_cb, .event = host_cb, .auth = auth_cb, .user = &ho };
+    RD_REQUIRE(ctx, rd_host_start(TEST_PORT, p.host_id, &hcb, &host) == RD_OK);
+
+    /* Senha certa: entra direto, sem pedido de aceite. */
+    bool connected = false;
+    RD_CHECK(ctx, run_password(ctx, &ho, host, &p, GOOD_PW, &connected) == RD_OK);
+    RD_CHECK(ctx, connected);
+    RD_CHECK(ctx, atomic_load(&ho.started_unattended) == 1 && atomic_load(&ho.consents) == 0);
+    RD_CHECK(ctx, wait_for(&ho.ended, 1, 5000));
+
+    /* Senha errada: recusada, sem diálogo e com evento para o host avisar o usuário. */
+    RD_CHECK(ctx, run_password(ctx, &ho, host, &p, "senha-errada", &connected) == RD_ERR_AUTH);
+    RD_CHECK(ctx, !connected);
+    RD_CHECK(ctx, wait_for(&ho.auth_failed, 1, 5000));
+    RD_CHECK(ctx, atomic_load(&ho.consents) == 0);
+
+    /* Mais 4 erros -> 5 seguidos -> bloqueado; até a senha CERTA é recusada agora. */
+    for (int i = 0; i < 4; i++) {
+        run_password(ctx, &ho, host, &p, "outra-errada", &connected);
+    }
+    int calls_before = atomic_load(&ho.auth_calls);
+    RD_CHECK(ctx, run_password(ctx, &ho, host, &p, GOOD_PW, &connected) == RD_ERR_LOCKED);
+    RD_CHECK(ctx, !connected);
+    RD_CHECK(ctx, atomic_load(&ho.auth_calls) == calls_before);   /* nem calculou o hash */
+
+    rd_host_stop(&host);
+    pair_free(&p);
+}
+
+/* Acesso não supervisionado DESLIGADO: a senha é ignorada e cai no aceite manual. */
+static void test_password_when_disabled(rd_test_ctx *ctx)
+{
+    host_obs ho = { .allow = true, .unattended = false };
+    viewer_obs dummy = { 0 };
+    pair p = { 0 };
+    rd_host *host = NULL;
+    RD_REQUIRE(ctx, pair_init(&p, &ho, &dummy));
+    rd_host_callbacks hcb = { .consent = consent_cb, .event = host_cb, .auth = auth_cb, .user = &ho };
+    RD_REQUIRE(ctx, rd_host_start(TEST_PORT, p.host_id, &hcb, &host) == RD_OK);
+    bool connected = false;
+    RD_CHECK(ctx, run_password(ctx, &ho, host, &p, GOOD_PW, &connected) == RD_OK);
+    RD_CHECK(ctx, connected);
+    RD_CHECK(ctx, atomic_load(&ho.consents) == 1);              /* perguntou ao usuário */
+    RD_CHECK(ctx, atomic_load(&ho.started_unattended) == 0);
+    rd_host_stop(&host);
+    pair_free(&p);
+}
+
+/* Lista de telas e troca de tela (este PC de desenvolvimento tem 2 monitores;
+ * com 1 só, a parte da troca é pulada). */
+static void test_monitor_switch(rd_test_ctx *ctx)
+{
+    host_obs ho = { .allow = true };
+    viewer_obs vo = { .trust = true };
+    pair p = { 0 };
+    rd_host *host = NULL;
+    rd_viewer *viewer = NULL;
+    RD_REQUIRE(ctx, pair_init(&p, &ho, &vo));
+    rd_host_callbacks hcb = { .consent = consent_cb, .event = host_cb, .auth = auth_cb, .user = &ho };
+    RD_REQUIRE(ctx, rd_host_start(TEST_PORT, p.host_id, &hcb, &host) == RD_OK);
+    rd_viewer_callbacks vcb = { .event = viewer_cb, .verify = verify_cb, .user = &vo };
+    RD_REQUIRE(ctx, rd_viewer_start("127.0.0.1", TEST_PORT, p.viewer_id, NULL, &vcb, &viewer) == RD_OK);
+
+    RD_CHECK(ctx, wait_for(&vo.frames, 1, 10000));
+    rd_msg_monitors m;
+    if (RD_CHECK(ctx, wait_for(&vo.monitors, 1, 5000) && rd_viewer_get_monitors(viewer, &m))) {
+        RD_CHECK(ctx, m.count >= 1 && m.current == 0 && m.mon[0].primary);
+        printf("      %u tela(s)\n", (unsigned)m.count);
+        if (m.count >= 2) {
+            RD_CHECK(ctx, rd_viewer_select_monitor(viewer, 1) == RD_OK);
+            RD_CHECK(ctx, wait_for(&vo.monitors, 2, 5000));
+            rd_msg_monitors after;
+            RD_CHECK(ctx, rd_viewer_get_monitors(viewer, &after) && after.current == 1);
+            /* O framebuffer passa a ter o tamanho da tela 2 (pares, por causa do H.264). */
+            int frames = atomic_load(&vo.frames);
+            RD_CHECK(ctx, wait_for(&vo.frames, frames + 1, 5000));
+            const uint8_t *px = NULL;
+            uint32_t w = 0, h = 0;
+            if (RD_CHECK(ctx, rd_viewer_lock_frame(viewer, &px, &w, &h))) {
+                rd_viewer_unlock_frame(viewer);
+                RD_CHECK(ctx, w == (m.mon[1].w & ~1u) && h == (m.mon[1].h & ~1u));
+                printf("      trocou para a tela 2: %ux%u\n", w, h);
+            }
+            /* Índice inexistente é ignorado (não derruba a sessão). */
+            RD_CHECK(ctx, rd_viewer_select_monitor(viewer, 9) == RD_OK);
+            rd_sleep_ms(300);
+            RD_CHECK(ctx, atomic_load(&vo.closed) == 0);
+        }
+    }
+    rd_viewer_stop(&viewer);
     rd_host_stop(&host);
     pair_free(&p);
 }
@@ -234,8 +385,8 @@ static void test_nothing_listening(rd_test_ctx *ctx)
     rd_identity *id = NULL;
     rd_viewer *viewer = NULL;
     RD_REQUIRE(ctx, rd_identity_generate(&id) == RD_OK);
-    rd_viewer_callbacks vcb = { viewer_cb, verify_cb, &vo };
-    RD_REQUIRE(ctx, rd_viewer_start("127.0.0.1", TEST_PORT + 1, id, &vcb, &viewer) == RD_OK);
+    rd_viewer_callbacks vcb = { .event = viewer_cb, .verify = verify_cb, .user = &vo };
+    RD_REQUIRE(ctx, rd_viewer_start("127.0.0.1", TEST_PORT + 1, id, NULL, &vcb, &viewer) == RD_OK);
     RD_CHECK(ctx, wait_for(&vo.closed, 1, 10000));
     RD_CHECK(ctx, atomic_load(&vo.close_err) == RD_ERR_NOT_FOUND);
     RD_CHECK(ctx, atomic_load(&vo.verifies) == 0);   /* nem chegou a perguntar o ID */
@@ -248,7 +399,7 @@ static void test_port_in_use(rd_test_ctx *ctx)
     host_obs ho = { .allow = false };
     rd_identity *id = NULL;
     RD_REQUIRE(ctx, rd_identity_generate(&id) == RD_OK);
-    rd_host_callbacks hcb = { consent_cb, host_cb, &ho };
+    rd_host_callbacks hcb = { .consent = consent_cb, .event = host_cb, .auth = auth_cb, .user = &ho };
     rd_host *a = NULL, *b = NULL;
     RD_REQUIRE(ctx, rd_host_start(TEST_PORT, id, &hcb, &a) == RD_OK);
     RD_CHECK(ctx, rd_host_start(TEST_PORT, id, &hcb, &b) == RD_ERR_BUSY);
@@ -262,6 +413,9 @@ static const rd_test_case CASES[] = {
     { "tiles_fallback",      test_loopback_tiles_fallback },
     { "rejected_connection", test_rejected_connection },
     { "untrusted_host",      test_untrusted_host },
+    { "unattended_password", test_unattended_password },
+    { "password_disabled",   test_password_when_disabled },
+    { "monitor_switch",      test_monitor_switch },
     { "nothing_listening",   test_nothing_listening },
     { "port_in_use",         test_port_in_use },
 };

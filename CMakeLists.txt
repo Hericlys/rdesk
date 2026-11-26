@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(rdesk
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "RDesk - remote desktop in C17"
     LANGUAGES C)
 
@@ -90,6 +90,7 @@ if(WIN32)
         src/crypto/crypto.c
         src/crypto/identity.c
         src/crypto/tls.c
+        src/crypto/password.c
     )
     target_link_libraries(rd_crypto PUBLIC rd_platform PRIVATE rd_mbedtls)
     rd_target_defaults(rd_crypto)

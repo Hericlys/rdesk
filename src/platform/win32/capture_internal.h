@@ -37,10 +37,12 @@ void   rd_dib_to_frame(const rd_dib *d, rd_frame *out);
 typedef struct rd_capture_gdi rd_capture_gdi;
 rd_err rd_capture_gdi_create(rd_capture_gdi **out);
 void   rd_capture_gdi_destroy(rd_capture_gdi **c);
-rd_err rd_capture_gdi_frame(rd_capture_gdi *c, rd_frame *out);
+/* Captura o retângulo da tela `mon` no desktop virtual. */
+rd_err rd_capture_gdi_frame(rd_capture_gdi *c, const rd_monitor_info *mon, rd_frame *out);
 
 typedef struct rd_capture_dxgi rd_capture_dxgi;
-rd_err rd_capture_dxgi_create(rd_capture_dxgi **out);
+/* Duplica a saída (monitor) cujo canto superior esquerdo é (mon->x, mon->y). */
+rd_err rd_capture_dxgi_create(const rd_monitor_info *mon, rd_capture_dxgi **out);
 void   rd_capture_dxgi_destroy(rd_capture_dxgi **c);
 /* RD_ERR_PLATFORM: duplicação perdida (troca de resolução, tela do UAC...);
  * a próxima chamada tenta recriar. RD_ERR_EMPTY: duplicação ok, mas ainda sem

@@ -23,7 +23,11 @@
 #include "rd/proto/proto.h"
 
 typedef enum rd_viewer_event {
-    RD_VIEWER_AWAITING_CONSENT,   /* ID confirmado, pedido enviado: esperando o "sim" lá */
+    RD_VIEWER_AUTHENTICATING,     /* senha enviada: o host está conferindo */
+    /* ID confirmado, pedido enviado: esperando o "sim" lá. err = RD_ERR_DENIED
+     * quando havia senha mas o acesso não supervisionado está desligado lá. */
+    RD_VIEWER_AWAITING_CONSENT,
+    RD_VIEWER_MONITORS,           /* lista de telas do host chegou/mudou */
     RD_VIEWER_CONNECTED,   /* handshake concluído e acesso aceito */
     RD_VIEWER_RESIZED,     /* resolução do host mudou */
     RD_VIEWER_FRAME,       /* framebuffer atualizado */
@@ -39,9 +43,14 @@ typedef struct rd_viewer_callbacks {
 
 typedef struct rd_viewer rd_viewer;
 
-/* `id` é emprestado e precisa viver até rd_viewer_stop(). */
+/*
+ * `id` é emprestado e precisa viver até rd_viewer_stop().
+ * password: NULL/"" = pedir aceite ao usuário de lá; senão tenta o acesso não
+ * supervisionado (é copiada; a cópia é apagada logo depois de enviada).
+ * Erros de senha chegam no RD_VIEWER_CLOSED: RD_ERR_AUTH ou RD_ERR_LOCKED.
+ */
 rd_err rd_viewer_start(const char *host, uint16_t port, const rd_identity *id,
-                       const rd_viewer_callbacks *cb, rd_viewer **out);
+                       const char *password, const rd_viewer_callbacks *cb, rd_viewer **out);
 /* Desconecta, espera a thread de rede e libera tudo; escreve NULL em *viewer.
  * Depois do retorno, nenhum callback é chamado. */
 void rd_viewer_stop(rd_viewer **viewer);
@@ -61,5 +70,10 @@ void rd_viewer_unlock_frame(rd_viewer *v);
 
 /* true depois que o primeiro frame H.264 chegou (para mostrar na UI/testes). */
 bool rd_viewer_is_h264(const rd_viewer *v);
+
+/* Telas do host (cópia). false enquanto a lista não chegou. */
+bool rd_viewer_get_monitors(rd_viewer *v, rd_msg_monitors *out);
+/* Pede ao host para transmitir a tela `index` (da lista acima). */
+rd_err rd_viewer_select_monitor(rd_viewer *v, uint8_t index);
 
 #endif /* RD_SESSION_VIEWER_H */

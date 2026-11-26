@@ -14,8 +14,9 @@
 #include "rd/base/err.h"
 #include "rd/proto/proto.h"
 
-/* (x, y) já em pixels da tela do host; valores fora da tela são limitados. */
-rd_err rd_input_mouse(const rd_msg_mouse *m, uint32_t screen_w, uint32_t screen_h);
+/* (x, y) em pixels RELATIVOS à tela `mon` (a que está sendo transmitida);
+ * valores fora dela são limitados à borda. */
+rd_err rd_input_mouse(const rd_msg_mouse *m, const rd_monitor_info *mon);
 rd_err rd_input_key(const rd_msg_key *k);
 
 #endif /* RD_PLATFORM_INPUT_H */

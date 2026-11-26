@@ -162,7 +162,58 @@ static void test_h264_message(rd_test_ctx *ctx)
     RD_CHECK(ctx, n == RD_PROTO_HEADER_SIZE && h.type == RD_MSG_KEYFRAME_REQ && h.length == 0);
 }
 
+static void test_monitors_and_auth(rd_test_ctx *ctx)
+{
+    uint8_t buf[512];
+    size_t n = 0;
+    rd_msg_header h;
+
+    /* Duas telas, a segunda com Y negativo (caso real: monitor acima da principal). */
+    rd_msg_monitors in = { .count = 2, .current = 1 };
+    in.mon[0] = (rd_monitor_info){ 0, 0, 1366, 768, true };
+    in.mon[1] = (rd_monitor_info){ 1366, -309, 1920, 1080, false };
+    RD_REQUIRE(ctx, rd_proto_write_monitors(&in, buf, sizeof buf, &n) == RD_OK);
+    RD_REQUIRE(ctx, rd_proto_header_decode(buf, &h) == RD_OK && h.type == RD_MSG_MONITOR_LIST);
+    rd_msg_monitors out;
+    RD_REQUIRE(ctx, rd_proto_read_monitors(buf + RD_PROTO_HEADER_SIZE, h.length, &out) == RD_OK);
+    RD_CHECK(ctx, out.count == 2 && out.current == 1);
+    RD_CHECK(ctx, out.mon[1].x == 1366 && out.mon[1].y == -309 && out.mon[1].w == 1920 && !out.mon[1].primary);
+    RD_CHECK(ctx, out.mon[0].primary);
+    /* Hostis: índice atual fora da lista, tamanho errado. */
+    buf[RD_PROTO_HEADER_SIZE + 1] = 5;
+    RD_CHECK(ctx, rd_proto_read_monitors(buf + RD_PROTO_HEADER_SIZE, h.length, &out) == RD_ERR_PROTOCOL);
+    buf[RD_PROTO_HEADER_SIZE + 1] = 1;
+    RD_CHECK(ctx, rd_proto_read_monitors(buf + RD_PROTO_HEADER_SIZE, h.length - 1, &out) == RD_ERR_PROTOCOL);
+    in.current = 2;
+    RD_CHECK(ctx, rd_proto_write_monitors(&in, buf, sizeof buf, &n) == RD_ERR_INVALID_ARG);
+
+    uint8_t idx = 0;
+    RD_REQUIRE(ctx, rd_proto_write_monitor_select(1, buf, sizeof buf, &n) == RD_OK);
+    RD_CHECK(ctx, rd_proto_read_monitor_select(buf + RD_PROTO_HEADER_SIZE, 1, &idx) == RD_OK && idx == 1);
+    uint8_t bad = RD_MAX_MONITORS;
+    RD_CHECK(ctx, rd_proto_read_monitor_select(&bad, 1, &idx) == RD_ERR_PROTOCOL);
+
+    /* Senha: ida e volta, '\0' no meio e tamanho fora do limite. */
+    static const char pw[] = "senha forte 123";
+    char back[RD_MAX_PASSWORD + 1];
+    RD_REQUIRE(ctx, rd_proto_write_auth(pw, sizeof pw - 1, buf, sizeof buf, &n) == RD_OK);
+    RD_REQUIRE(ctx, rd_proto_header_decode(buf, &h) == RD_OK && h.type == RD_MSG_AUTH);
+    RD_CHECK(ctx, rd_proto_read_auth(buf + RD_PROTO_HEADER_SIZE, h.length, back, sizeof back) == RD_OK);
+    RD_CHECK(ctx, strcmp(back, pw) == 0);
+    buf[RD_PROTO_HEADER_SIZE + 3] = 0;
+    RD_CHECK(ctx, rd_proto_read_auth(buf + RD_PROTO_HEADER_SIZE, h.length, back, sizeof back) == RD_ERR_PROTOCOL);
+    RD_CHECK(ctx, rd_proto_write_auth(pw, 0, buf, sizeof buf, &n) == RD_ERR_INVALID_ARG);
+    RD_CHECK(ctx, rd_proto_write_auth(pw, RD_MAX_PASSWORD + 1, buf, sizeof buf, &n) == RD_ERR_INVALID_ARG);
+
+    rd_auth_status st;
+    RD_REQUIRE(ctx, rd_proto_write_auth_result(RD_AUTH_LOCKED, buf, sizeof buf, &n) == RD_OK);
+    RD_CHECK(ctx, rd_proto_read_auth_result(buf + RD_PROTO_HEADER_SIZE, 1, &st) == RD_OK && st == RD_AUTH_LOCKED);
+    uint8_t bogus = 9;
+    RD_CHECK(ctx, rd_proto_read_auth_result(&bogus, 1, &st) == RD_ERR_PROTOCOL);
+}
+
 static const rd_test_case CASES[] = {
+    { "monitors_and_auth",             test_monitors_and_auth },
     { "h264_message",                  test_h264_message },
     { "header_roundtrip_and_limits",   test_header_roundtrip_and_limits },
     { "hello_roundtrip_and_bad_magic", test_hello_roundtrip_and_bad_magic },

@@ -21,6 +21,8 @@ static const char *const RD_ERR_STRINGS[] = {
     [RD_ERR_CRYPTO]       = "crypto/TLS failure",
     [RD_ERR_UNTRUSTED]    = "peer identity not trusted",
     [RD_ERR_UNREACHABLE]  = "host unreachable",
+    [RD_ERR_AUTH]         = "wrong password",
+    [RD_ERR_LOCKED]       = "locked out (too many attempts)",
 };
 
 _Static_assert(sizeof RD_ERR_STRINGS / sizeof RD_ERR_STRINGS[0] == RD_ERR_COUNT_,

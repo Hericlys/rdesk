@@ -1,5 +1,5 @@
 /*
- * rdesk.exe: interface Win32 do RDesk (M3).
+ * rdesk.exe: interface Win32 do RDesk (0.4: várias telas + acesso não supervisionado).
  *
  * Esta é a camada mais externa: só sabe desenhar janelas e repassar eventos.
  * Toda a lógica de rede, vídeo e criptografia está em rd_session/rd_crypto.
@@ -21,9 +21,11 @@
 #include <commctrl.h>   /* EM_SETCUEBANNER (texto de exemplo no campo de IP) */
 #include <windowsx.h>
 
+#include "resource.h"
 #include "rd/base/err.h"
 #include "rd/crypto/crypto.h"
 #include "rd/crypto/identity.h"
+#include "rd/crypto/password.h"
 #include "rd/platform/fs.h"
 #include "rd/platform/net.h"
 #include "rd/proto/proto.h"
@@ -35,7 +37,10 @@
 #define WM_APP_VIEWER_EVENT (WM_APP + 2)
 #define WM_APP_VERIFY       (WM_APP + 3)   /* rede -> UI: confirmar o ID (lParam = verify_req*) */
 
-enum { ID_EDIT_IP = 101, ID_BTN_CONNECT, ID_BTN_END };
+enum {
+    ID_EDIT_IP = 101, ID_BTN_CONNECT, ID_BTN_END, ID_EDIT_CONN_PW, ID_CHK_UNATTENDED, ID_BTN_SETPW,
+    ID_MON_FIRST = 1000   /* menu "Telas" do viewer: ID_MON_FIRST + índice */
+};
 
 static const wchar_t MAIN_CLASS[] = L"RDeskMain";
 static const wchar_t VIEWER_CLASS[] = L"RDeskViewer";
@@ -46,13 +51,15 @@ static const wchar_t VIEWER_CLASS[] = L"RDeskViewer";
 typedef struct app_state {
     HINSTANCE inst;
     HWND main;                       /* só leitura depois do WM_CREATE */
-    HWND lbl_id, lbl_ips, lbl_status, btn_end, edit_ip, btn_connect, lbl_footer;
+    HWND lbl_id, lbl_ips, lbl_status, btn_end, edit_ip, edit_pw, btn_connect, lbl_footer;
+    HWND chk_ua, btn_setpw, lbl_ua;
     HFONT font, font_id;
     rd_host *host;
     bool session_active;
     rd_identity *identity;           /* só leitura depois do WinMain */
     char my_id[RD_ID_STR_SIZE];      /* só leitura depois do WinMain */
     char known_hosts_path[RD_PATH_MAX];   /* idem */
+    char ua_path[RD_PATH_MAX];            /* idem: config do acesso não supervisionado */
 } app_state;
 
 static app_state g_app;
@@ -60,6 +67,18 @@ static app_state g_app;
 /* Protege o arquivo de hosts confiáveis: duas janelas de viewer podem
  * confirmar IDs ao mesmo tempo, cada uma na sua thread de rede. */
 static SRWLOCK g_trust_lock = SRWLOCK_INIT;
+
+/* Acesso não supervisionado: escrito pela UI (configuração), lido pela thread
+ * do host (callback de senha). O lock cobre só a CÓPIA dos campos; o PBKDF2
+ * (lento) roda fora dele. Padrão: DESLIGADO (regra do projeto). */
+typedef struct unattended_cfg {
+    bool enabled;
+    bool has_password;
+    rd_password_record rec;
+} unattended_cfg;
+
+static SRWLOCK g_ua_lock = SRWLOCK_INIT;
+static unattended_cfg g_ua;
 
 /* ------------------------------------------------------------------------ */
 /* Utilitários                                                              */
@@ -106,6 +125,19 @@ static bool on_host_consent(void *user, const char *peer, const char *peer_id)
     return r == IDYES;
 }
 
+/* Thread do HOST: confere a senha do acesso não supervisionado. */
+static rd_auth_status on_host_auth(void *user, const char *password)
+{
+    (void)user;
+    AcquireSRWLockShared(&g_ua_lock);
+    unattended_cfg cfg = g_ua;   /* cópia: o hash lento roda fora do lock */
+    ReleaseSRWLockShared(&g_ua_lock);
+    if (!cfg.enabled || !cfg.has_password) {
+        return RD_AUTH_DISABLED;
+    }
+    return rd_password_verify(&cfg.rec, password) ? RD_AUTH_OK : RD_AUTH_WRONG;
+}
+
 static void on_host_event(void *user, rd_host_event ev, const char *peer, const char *peer_id,
                           rd_err err)
 {
@@ -136,7 +168,10 @@ static void on_host_event(void *user, rd_host_event ev, const char *peer, const 
 typedef enum viewer_phase {
     PHASE_CONNECTING,       /* TCP + TLS */
     PHASE_CONFIRM_ID,       /* esperando o usuário DESTE PC confirmar o ID */
-    PHASE_AWAITING_PEER     /* pedido enviado: esperando o "sim" no outro PC */
+    PHASE_AUTH,             /* senha enviada: o outro PC está conferindo */
+    PHASE_AWAITING_PEER,    /* pedido enviado: esperando o "sim" no outro PC */
+    PHASE_AWAITING_PEER_NOUA, /* idem, mas a senha foi ignorada (não supervisionado desligado lá) */
+    PHASE_COUNT_
 } viewer_phase;
 
 typedef struct viewer_win {
@@ -148,6 +183,7 @@ typedef struct viewer_win {
     bool codec_shown;
     viewer_phase phase;  /* só a thread da UI */
     atomic_bool closing; /* a janela está fechando: a rede para de esperar a UI */
+    HMENU menu_screens;  /* submenu "Telas" (só a thread da UI) */
 } viewer_win;
 
 static void on_viewer_event(void *user, rd_viewer_event ev, rd_err err)
@@ -334,6 +370,12 @@ static const wchar_t *viewer_error_text(rd_err err)
     case RD_ERR_TIMEOUT:
         return L"Tempo esgotado esperando o outro computador.\n\n"
                L"Ninguém respondeu ao pedido de acesso a tempo?";
+    case RD_ERR_AUTH:
+        return L"Senha incorreta.\n\nConfira a senha do acesso não supervisionado definida "
+               L"no outro computador.";
+    case RD_ERR_LOCKED:
+        return L"Muitas tentativas com senha errada: o outro computador bloqueou o acesso "
+               L"por senha temporariamente.\n\nAguarde alguns minutos e tente de novo.";
     case RD_ERR_INVALID_ARG: return L"Endereço inválido.";
     case RD_ERR_PROTOCOL: return L"O outro lado enviou dados inválidos (versões diferentes?).";
     default:
@@ -389,9 +431,14 @@ static void viewer_paint(HWND hwnd, viewer_win *vw)
             [PHASE_CONNECTING] = L"Conectando…",
             [PHASE_CONFIRM_ID] = L"Confira o ID do outro computador na janela de confirmação\n"
                                  L"(o pedido de acesso só aparece lá depois do seu \"Sim\").",
+            [PHASE_AUTH] = L"Conferindo a senha no outro computador…",
             [PHASE_AWAITING_PEER] = L"Pedido enviado.\n\nAguardando a pessoa no outro computador "
                                     L"clicar em \"Sim\" no RDesk dela.",
+            [PHASE_AWAITING_PEER_NOUA] =
+                L"A senha não foi usada: o acesso não supervisionado está DESLIGADO no outro "
+                L"computador.\n\nAguardando a pessoa de lá clicar em \"Sim\" no RDesk dela.",
         };
+        _Static_assert(sizeof TEXT / sizeof TEXT[0] == PHASE_COUNT_, "um texto para cada etapa");
         /* DrawText não centraliza na vertical com várias linhas: mede e desloca. */
         RECT tr = cr;
         DrawTextW(hdc, TEXT[vw->phase], -1, &tr, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
@@ -401,6 +448,37 @@ static void viewer_paint(HWND hwnd, viewer_win *vw)
         DrawTextW(hdc, TEXT[vw->phase], -1, &tr, DT_CENTER | DT_WORDBREAK);
     }
     EndPaint(hwnd, &ps);
+}
+
+/*
+ * Menu "Telas" do viewer: um item por monitor do outro computador, com a tela
+ * transmitida marcada. Recriado sempre que a lista chega (monitor plugado,
+ * troca feita). Fica na barra de menu da janela, visível e a um clique.
+ */
+static void viewer_update_screens_menu(HWND hwnd, viewer_win *vw)
+{
+    rd_msg_monitors m;
+    if (vw->v == NULL || !rd_viewer_get_monitors(vw->v, &m)) {
+        return;
+    }
+    HMENU bar = GetMenu(hwnd);
+    if (bar == NULL) {
+        bar = CreateMenu();
+        vw->menu_screens = CreatePopupMenu();
+        AppendMenuW(bar, MF_POPUP, (UINT_PTR)vw->menu_screens, L"&Telas");
+        SetMenu(hwnd, bar);   /* a janela passa a ser dona do menu (destruído com ela) */
+    }
+    while (GetMenuItemCount(vw->menu_screens) > 0) {
+        DeleteMenu(vw->menu_screens, 0, MF_BYPOSITION);
+    }
+    for (uint8_t i = 0; i < m.count; i++) {
+        wchar_t item[96];
+        swprintf(item, sizeof item / sizeof item[0], L"Tela %u  —  %u × %u%ls", (unsigned)i + 1,
+                 (unsigned)m.mon[i].w, (unsigned)m.mon[i].h, m.mon[i].primary ? L"  (principal)" : L"");
+        AppendMenuW(vw->menu_screens, MF_STRING | (i == m.current ? MF_CHECKED : 0u),
+                    ID_MON_FIRST + i, item);
+    }
+    DrawMenuBar(hwnd);
 }
 
 /* Converte um ponto da janela para pixels da tela remota. */
@@ -459,12 +537,23 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_VERIFY:
         viewer_ask_identity(hwnd, vw, (verify_req *)lp);   /* NÃO usar vw depois daqui */
         return 0;
+    case WM_COMMAND:
+        if (LOWORD(wp) >= ID_MON_FIRST && LOWORD(wp) < ID_MON_FIRST + RD_MAX_MONITORS && vw->v != NULL) {
+            rd_viewer_select_monitor(vw->v, (uint8_t)(LOWORD(wp) - ID_MON_FIRST));
+            return 0;
+        }
+        break;
     case WM_APP_VIEWER_EVENT: {
         rd_viewer_event ev = (rd_viewer_event)wp;
         rd_err err = (rd_err)lp;
-        if (ev == RD_VIEWER_AWAITING_CONSENT) {
-            vw->phase = PHASE_AWAITING_PEER;
+        if (ev == RD_VIEWER_AUTHENTICATING) {
+            vw->phase = PHASE_AUTH;
             InvalidateRect(hwnd, NULL, FALSE);
+        } else if (ev == RD_VIEWER_AWAITING_CONSENT) {
+            vw->phase = err == RD_ERR_DENIED ? PHASE_AWAITING_PEER_NOUA : PHASE_AWAITING_PEER;
+            InvalidateRect(hwnd, NULL, FALSE);
+        } else if (ev == RD_VIEWER_MONITORS) {
+            viewer_update_screens_menu(hwnd, vw);
         } else if (ev == RD_VIEWER_CONNECTED) {
             wchar_t title[200];
             swprintf(title, sizeof title / sizeof title[0], L"RDesk — controlando %ls", vw->target);
@@ -562,11 +651,18 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static void viewer_open(const wchar_t *target)
+/* password: senha do acesso não supervisionado do outro PC ("" = pedir aceite). */
+static void viewer_open(const wchar_t *target, const wchar_t *password)
 {
     char host8[256];
     if (WideCharToMultiByte(CP_UTF8, 0, target, -1, host8, sizeof host8, NULL, NULL) == 0) {
         MessageBoxW(g_app.main, L"Endereço inválido.", L"RDesk", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    char pw8[RD_MAX_PASSWORD + 1] = "";
+    if (password[0] != L'\0' &&
+        WideCharToMultiByte(CP_UTF8, 0, password, -1, pw8, sizeof pw8, NULL, NULL) == 0) {
+        MessageBoxW(g_app.main, L"Senha longa demais.", L"RDesk", MB_OK | MB_ICONWARNING);
         return;
     }
     viewer_win *vw = calloc(1, sizeof *vw);
@@ -591,7 +687,8 @@ static void viewer_open(const wchar_t *target)
      * join da thread de rede: os callbacks podem usar vw com segurança). */
     vw->hwnd = hwnd;
     rd_viewer_callbacks cb = { .event = on_viewer_event, .verify = on_viewer_verify, .user = vw };
-    rd_err err = rd_viewer_start(host8, RD_DEFAULT_PORT, g_app.identity, &cb, &vw->v);
+    rd_err err = rd_viewer_start(host8, RD_DEFAULT_PORT, g_app.identity, pw8, &cb, &vw->v);
+    SecureZeroMemory(pw8, sizeof pw8);   /* o viewer tem a própria cópia (e a apaga ao enviar) */
     if (err != RD_OK) {
         MessageBoxW(hwnd, viewer_error_text(err), L"RDesk", MB_OK | MB_ICONWARNING);
         DestroyWindow(hwnd);
@@ -645,17 +742,157 @@ static void main_create_controls(HWND hwnd)
     g_app.btn_end = make_control(hwnd, L"BUTTON", L"Encerrar sessão", WS_TABSTOP | WS_DISABLED,
                                  384, 90, 132, 28, ID_BTN_END);
 
-    make_control(hwnd, L"STATIC", L"CONTROLAR OUTRO COMPUTADOR", 0, 16, 144, 480, 20, 0);
-    make_control(hwnd, L"STATIC", L"IP do outro PC:", 0, 16, 172, 100, 20, 0);
+    make_control(hwnd, L"STATIC", L"ACESSO NÃO SUPERVISIONADO (entrar neste PC com senha)", 0,
+                 16, 138, 500, 20, 0);
+    g_app.chk_ua = make_control(hwnd, L"BUTTON", L"Permitir acesso com senha, sem precisar aceitar",
+                                WS_TABSTOP | BS_AUTOCHECKBOX, 16, 160, 360, 24, ID_CHK_UNATTENDED);
+    g_app.btn_setpw = make_control(hwnd, L"BUTTON", L"Definir senha…", WS_TABSTOP,
+                                   384, 158, 132, 28, ID_BTN_SETPW);
+    g_app.lbl_ua = make_control(hwnd, L"STATIC", L"", 0, 34, 186, 480, 20, 0);
+
+    make_control(hwnd, L"STATIC", L"CONTROLAR OUTRO COMPUTADOR", 0, 16, 220, 480, 20, 0);
+    make_control(hwnd, L"STATIC", L"IP do outro PC:", 0, 16, 248, 110, 20, 0);
     g_app.edit_ip = make_control(hwnd, L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                                 116, 169, 260, 26, ID_EDIT_IP);
+                                 128, 245, 248, 26, ID_EDIT_IP);
     g_app.btn_connect = make_control(hwnd, L"BUTTON", L"Conectar", WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                     384, 168, 132, 28, ID_BTN_CONNECT);
+                                     384, 244, 132, 28, ID_BTN_CONNECT);
     SendMessageW(g_app.edit_ip, EM_SETCUEBANNER, TRUE, (LPARAM)L"ex.: 192.168.1.20");
+    make_control(hwnd, L"STATIC", L"Senha (opcional):", 0, 16, 282, 110, 20, 0);
+    g_app.edit_pw = make_control(hwnd, L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+                                 128, 279, 248, 26, ID_EDIT_CONN_PW);
+    SendMessageW(g_app.edit_pw, EM_SETCUEBANNER, TRUE, (LPARAM)L"vazio = pedir para aceitarem");
 
     g_app.lbl_footer = make_control(hwnd, L"STATIC",
         L"Conexão criptografada (TLS 1.3). Na 1ª conexão, confira o ID do outro PC.",
-        0, 16, 216, 500, 20, 0);
+        0, 16, 318, 500, 20, 0);
+}
+
+/* Reflete a configuração do acesso não supervisionado nos controles. */
+static void main_update_ua_controls(void)
+{
+    AcquireSRWLockShared(&g_ua_lock);
+    bool enabled = g_ua.enabled, has = g_ua.has_password;
+    ReleaseSRWLockShared(&g_ua_lock);
+    Button_SetCheck(g_app.chk_ua, enabled ? BST_CHECKED : BST_UNCHECKED);
+    SetWindowTextW(g_app.lbl_ua,
+        !has ? L"Senha: não definida (defina uma para poder ligar)."
+             : enabled ? L"LIGADO: quem souber a senha entra sem você aceitar (o aviso vermelho aparece)."
+                       : L"Desligado. Senha definida.");
+    InvalidateRect(g_app.lbl_ua, NULL, TRUE);
+}
+
+/* Grava a configuração (DPAPI). Chamado só na thread da UI. */
+static bool ua_save(void)
+{
+    AcquireSRWLockShared(&g_ua_lock);
+    unattended_cfg cfg = g_ua;
+    ReleaseSRWLockShared(&g_ua_lock);
+    if (!cfg.has_password) {
+        return true;
+    }
+    if (rd_unattended_save(g_app.ua_path, cfg.enabled, &cfg.rec) != RD_OK) {
+        MessageBoxW(g_app.main, L"Não foi possível salvar a configuração do acesso não supervisionado.",
+                    L"RDesk", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    return true;
+}
+
+/* --- Diálogo "Definir senha" ----------------------------------------------- */
+
+static INT_PTR CALLBACK pw_dialog_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)lp;
+    if (msg == WM_INITDIALOG) {
+        SendDlgItemMessageW(dlg, IDC_PW1, EM_LIMITTEXT, RD_MAX_PASSWORD / 4, 0);  /* UTF-8 até 4 B/char */
+        SendDlgItemMessageW(dlg, IDC_PW2, EM_LIMITTEXT, RD_MAX_PASSWORD / 4, 0);
+        return TRUE;
+    }
+    if (msg != WM_COMMAND) {
+        return FALSE;
+    }
+    if (LOWORD(wp) == IDCANCEL) {
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    }
+    if (LOWORD(wp) != IDOK) {
+        return FALSE;
+    }
+    wchar_t a[64], b[64];
+    GetDlgItemTextW(dlg, IDC_PW1, a, 64);
+    GetDlgItemTextW(dlg, IDC_PW2, b, 64);
+    char pw8[RD_MAX_PASSWORD + 1];
+    int n = WideCharToMultiByte(CP_UTF8, 0, a, -1, pw8, sizeof pw8, NULL, NULL);
+    const wchar_t *problem = NULL;
+    if (wcscmp(a, b) != 0) {
+        problem = L"As duas senhas não são iguais.";
+    } else if (n <= 0 || (size_t)(n - 1) < RD_PW_MIN_LEN) {
+        problem = L"Use pelo menos 8 caracteres.";
+    }
+    if (problem == NULL) {
+        /* PBKDF2 com 600k iterações: ~0,5 s. Cursor de espera enquanto calcula. */
+        HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+        rd_password_record rec;
+        rd_err err = rd_password_record_make(pw8, RD_PW_ITERATIONS, &rec);
+        SetCursor(old);
+        if (err != RD_OK) {
+            problem = L"Falha ao proteger a senha.";
+        } else {
+            AcquireSRWLockExclusive(&g_ua_lock);
+            g_ua.rec = rec;
+            g_ua.has_password = true;
+            ReleaseSRWLockExclusive(&g_ua_lock);
+            SecureZeroMemory(&rec, sizeof rec);
+        }
+    }
+    SecureZeroMemory(a, sizeof a);
+    SecureZeroMemory(b, sizeof b);
+    SecureZeroMemory(pw8, sizeof pw8);
+    if (problem != NULL) {
+        MessageBoxW(dlg, problem, L"RDesk", MB_OK | MB_ICONWARNING);
+        return TRUE;
+    }
+    EndDialog(dlg, IDOK);
+    return TRUE;
+}
+
+static void main_set_password(void)
+{
+    if (DialogBoxParamW(g_app.inst, MAKEINTRESOURCEW(IDD_PASSWORD), g_app.main, pw_dialog_proc, 0) == IDOK) {
+        ua_save();
+        main_update_ua_controls();
+        MessageBoxW(g_app.main, L"Senha definida. Marque \"Permitir acesso com senha\" para ligar o "
+                    L"acesso não supervisionado.", L"RDesk", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+static void main_toggle_unattended(void)
+{
+    bool want = Button_GetCheck(g_app.chk_ua) == BST_CHECKED;
+    AcquireSRWLockShared(&g_ua_lock);
+    bool has = g_ua.has_password;
+    ReleaseSRWLockShared(&g_ua_lock);
+    if (want && !has) {
+        main_set_password();   /* precisa de senha antes de ligar */
+        AcquireSRWLockShared(&g_ua_lock);
+        has = g_ua.has_password;
+        ReleaseSRWLockShared(&g_ua_lock);
+        if (!has) {
+            want = false;
+        }
+    }
+    if (want && MessageBoxW(g_app.main,
+            L"Ligar o acesso não supervisionado?\n\nQualquer pessoa que souber a senha poderá "
+            L"controlar este computador SEM você aceitar (o aviso vermelho de sessão continua "
+            L"aparecendo). Só funciona com o RDesk aberto.",
+            L"RDesk", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        want = false;
+    }
+    AcquireSRWLockExclusive(&g_ua_lock);
+    g_ua.enabled = want && g_ua.has_password;
+    ReleaseSRWLockExclusive(&g_ua_lock);
+    ua_save();
+    main_update_ua_controls();
 }
 
 static void main_set_status(const wchar_t *text)
@@ -669,9 +906,11 @@ static void main_on_host_event(host_note *n)
     wchar_t text[300];
     switch (n->ev) {
     case RD_HOST_SESSION_STARTED:
+    case RD_HOST_SESSION_STARTED_UNATTENDED:
         g_app.session_active = true;
         swprintf(text, sizeof text / sizeof text[0],
-                 L"● ESTE PC ESTÁ SENDO CONTROLADO por %ls\n   (ID %ls)", n->peer, n->peer_id);
+                 L"● ESTE PC ESTÁ SENDO CONTROLADO por %ls\n   (ID %ls)%ls", n->peer, n->peer_id,
+                 n->ev == RD_HOST_SESSION_STARTED_UNATTENDED ? L" — entrou COM SENHA" : L"");
         main_set_status(text);
         EnableWindow(g_app.btn_end, TRUE);
         SetWindowTextW(g_app.main, L"RDesk — EM SESSÃO (sendo controlado)");
@@ -693,6 +932,15 @@ static void main_on_host_event(host_note *n)
         swprintf(text, sizeof text / sizeof text[0],
                  L"Pedido de %ls recusado.\nAguardando conexões.", n->peer);
         main_set_status(text);
+        break;
+    case RD_HOST_AUTH_FAILED:
+        /* Transparência: o dono do PC vê que alguém tentou a senha. */
+        swprintf(text, sizeof text / sizeof text[0],
+                 n->err == RD_ERR_LOCKED
+                     ? L"Tentativa de %ls BLOQUEADA (muitas senhas erradas).\nAguardando conexões."
+                     : L"%ls tentou entrar com senha ERRADA.\nAguardando conexões.", n->peer);
+        main_set_status(text);
+        FlashWindow(g_app.main, TRUE);
         break;
     default:
         break;
@@ -718,15 +966,21 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == ID_BTN_CONNECT || LOWORD(wp) == IDOK) {   /* IDOK = Enter */
-            wchar_t ip[128];
+            wchar_t ip[128], pw[64];
             GetWindowTextW(g_app.edit_ip, ip, 128);
+            GetWindowTextW(g_app.edit_pw, pw, 64);
             if (ip[0] == L'\0') {
                 MessageBoxW(hwnd, L"Digite o IP do outro computador.", L"RDesk", MB_OK | MB_ICONINFORMATION);
             } else {
-                viewer_open(ip);
+                viewer_open(ip, pw);
             }
+            SecureZeroMemory(pw, sizeof pw);
         } else if (LOWORD(wp) == ID_BTN_END && g_app.host != NULL) {
             rd_host_end_session(g_app.host);
+        } else if (LOWORD(wp) == ID_CHK_UNATTENDED && HIWORD(wp) == BN_CLICKED) {
+            main_toggle_unattended();
+        } else if (LOWORD(wp) == ID_BTN_SETPW) {
+            main_set_password();
         }
         return 0;
     case WM_APP_HOST_EVENT: {
@@ -742,6 +996,11 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             SetTextColor(hdc, RGB(196, 0, 0));   /* indicador visível de sessão ativa */
         } else if ((HWND)lp == g_app.lbl_footer) {
             SetTextColor(hdc, RGB(110, 110, 110));
+        } else if ((HWND)lp == g_app.lbl_ua) {
+            AcquireSRWLockShared(&g_ua_lock);
+            bool on = g_ua.enabled;
+            ReleaseSRWLockShared(&g_ua_lock);
+            SetTextColor(hdc, on ? RGB(180, 90, 0) : RGB(110, 110, 110));   /* laranja = ligado */
         }
         return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
     }
@@ -809,6 +1068,16 @@ static bool app_load_identity(void)
     uint8_t fp[RD_FP_SIZE];
     rd_identity_fingerprint(g_app.identity, fp);
     rd_fp_to_id(fp, g_app.my_id);
+
+    /* Acesso não supervisionado: sem arquivo (ou arquivo ilegível) = DESLIGADO. */
+    snprintf(g_app.ua_path, sizeof g_app.ua_path, "%s\\unattended.bin", dir);
+    bool enabled = false;
+    rd_password_record rec;
+    if (rd_unattended_load(g_app.ua_path, &enabled, &rec) == RD_OK) {
+        g_ua.enabled = enabled;   /* nenhuma outra thread existe ainda: sem lock */
+        g_ua.has_password = true;
+        g_ua.rec = rec;
+    }
     return true;
 }
 
@@ -835,15 +1104,16 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     if (hwnd == NULL) {
         return 1;
     }
-    RECT r = { 0, 0, scale_px(hwnd, 532), scale_px(hwnd, 248) };
+    RECT r = { 0, 0, scale_px(hwnd, 532), scale_px(hwnd, 348) };
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0,
                              GetDpiForWindow(hwnd));
     SetWindowPos(hwnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
 
-    rd_host_callbacks cb = { .consent = on_host_consent, .event = on_host_event, .user = NULL };
+    rd_host_callbacks cb = { .consent = on_host_consent, .event = on_host_event,
+                             .auth = on_host_auth, .user = NULL };
     rd_err err = rd_host_start(RD_DEFAULT_PORT, g_app.identity, &cb, &g_app.host);
     if (err == RD_OK) {
-        main_set_status(L"Aguardando conexões.\nVocê sempre precisará aceitar cada pedido.");
+        main_set_status(L"Aguardando conexões.");
     } else if (err == RD_ERR_BUSY) {
         main_set_status(L"A porta 47070 já está em uso (outro RDesk aberto?).\n"
                         L"Este PC não receberá conexões; ainda é possível controlar outros.");
@@ -851,6 +1121,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         main_set_status(L"Não foi possível receber conexões neste PC.");
     }
 
+    main_update_ua_controls();
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
 

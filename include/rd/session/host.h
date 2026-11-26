@@ -23,11 +23,14 @@
 
 #include "rd/base/err.h"
 #include "rd/crypto/identity.h"
+#include "rd/proto/proto.h"   /* rd_auth_status */
 
 typedef enum rd_host_event {
     RD_HOST_SESSION_STARTED,
+    RD_HOST_SESSION_STARTED_UNATTENDED,   /* entrou com a senha (sem pedido de aceite) */
     RD_HOST_SESSION_ENDED,     /* err = motivo (RD_OK = encerramento normal) */
-    RD_HOST_REJECTED           /* o usuário local recusou */
+    RD_HOST_REJECTED,          /* o usuário local recusou */
+    RD_HOST_AUTH_FAILED        /* senha errada (RD_ERR_AUTH) ou bloqueada (RD_ERR_LOCKED) */
 } rd_host_event;
 
 /* peer = endereço IP do viewer; peer_id = ID dele (rd_fp_to_id), já
@@ -35,6 +38,13 @@ typedef enum rd_host_event {
 typedef struct rd_host_callbacks {
     bool (*consent)(void *user, const char *peer, const char *peer_id);
     void (*event)(void *user, rd_host_event ev, const char *peer, const char *peer_id, rd_err err);
+    /*
+     * Acesso não supervisionado (opcional; NULL = sempre desligado). Recebe a
+     * senha que o viewer mandou e devolve RD_AUTH_OK, RD_AUTH_WRONG ou
+     * RD_AUTH_DISABLED. O bloqueio por tentativas é feito pelo host. Pode
+     * demorar (~0,5 s de PBKDF2): roda na thread do host.
+     */
+    rd_auth_status (*auth)(void *user, const char *password);
     void *user;
 } rd_host_callbacks;
 

@@ -50,7 +50,11 @@ typedef enum rd_msg_type {
     RD_MSG_KEY = 6,
     RD_MSG_BYE = 7,
     RD_MSG_VIDEO_H264 = 8,      /* host -> viewer: um frame H.264 (M3) */
-    RD_MSG_KEYFRAME_REQ = 9     /* viewer -> host: "mande um keyframe" (M3) */
+    RD_MSG_KEYFRAME_REQ = 9,    /* viewer -> host: "mande um keyframe" (M3) */
+    RD_MSG_MONITOR_LIST = 10,   /* host -> viewer: telas disponíveis e a atual */
+    RD_MSG_MONITOR_SELECT = 11, /* viewer -> host: "mostre a tela N" */
+    RD_MSG_AUTH = 12,           /* viewer -> host: senha do acesso não supervisionado */
+    RD_MSG_AUTH_RESULT = 13     /* host -> viewer: resultado da senha */
 } rd_msg_type;
 
 typedef enum rd_role {
@@ -63,6 +67,34 @@ typedef enum rd_role {
 #define RD_CAP_INPUT_MOUSE (1ull << 1)
 #define RD_CAP_INPUT_KEY   (1ull << 2)
 #define RD_CAP_VIDEO_H264  (1ull << 3)   /* M3: o viewer sabe decodificar H.264 */
+#define RD_CAP_MULTI_MONITOR (1ull << 4) /* sabe listar/trocar de tela */
+/* No HELLO do viewer: "logo depois deste HELLO vem um RD_MSG_AUTH com senha". */
+#define RD_CAP_AUTH_PASSWORD (1ull << 5)
+
+enum {
+    RD_MAX_MONITORS = 16,
+    RD_MAX_PASSWORD = 128         /* bytes UTF-8 */
+};
+
+typedef struct rd_monitor_info {
+    int32_t x, y;                 /* posição no desktop virtual (pode ser negativa) */
+    uint16_t w, h;
+    bool primary;
+} rd_monitor_info;
+
+typedef struct rd_msg_monitors {
+    uint8_t count;                /* 1..RD_MAX_MONITORS */
+    uint8_t current;              /* índice da tela sendo transmitida */
+    rd_monitor_info mon[RD_MAX_MONITORS];
+} rd_msg_monitors;
+
+typedef enum rd_auth_status {
+    RD_AUTH_OK = 0,               /* senha certa: sessão começa sem pedir aceite */
+    RD_AUTH_WRONG = 1,            /* senha errada: o host fecha a conexão */
+    RD_AUTH_LOCKED = 2,           /* muitas tentativas erradas: bloqueado por um tempo */
+    RD_AUTH_DISABLED = 3,         /* acesso não supervisionado desligado: cai no pedido de aceite */
+    RD_AUTH_STATUS_COUNT_
+} rd_auth_status;
 
 /* VIDEO_H264: payload = u32 frame_id | u8 flags | bitstream Annex B (resto). */
 #define RD_H264_FLAG_KEY   0x01u
@@ -135,6 +167,18 @@ rd_err rd_proto_write_key(const rd_msg_key *m, uint8_t *buf, size_t cap, size_t 
 rd_err rd_proto_write_ack(uint32_t frame_id, uint8_t *buf, size_t cap, size_t *out_len);
 rd_err rd_proto_write_bye(uint8_t *buf, size_t cap, size_t *out_len);
 rd_err rd_proto_write_keyframe_req(uint8_t *buf, size_t cap, size_t *out_len);
+
+/* Telas e senha. A senha NUNCA vai fora do TLS (todo o protocolo é dentro dele). */
+rd_err rd_proto_write_monitors(const rd_msg_monitors *m, uint8_t *buf, size_t cap, size_t *out_len);
+rd_err rd_proto_read_monitors(const uint8_t *p, size_t len, rd_msg_monitors *out);
+rd_err rd_proto_write_monitor_select(uint8_t index, uint8_t *buf, size_t cap, size_t *out_len);
+rd_err rd_proto_read_monitor_select(const uint8_t *p, size_t len, uint8_t *index);
+/* password: UTF-8, 1..RD_MAX_PASSWORD bytes (sem terminador na rede). */
+rd_err rd_proto_write_auth(const char *password, size_t len, uint8_t *buf, size_t cap, size_t *out_len);
+/* Copia a senha para out (cap >= RD_MAX_PASSWORD + 1) e termina com '\0'. */
+rd_err rd_proto_read_auth(const uint8_t *p, size_t len, char *out, size_t cap);
+rd_err rd_proto_write_auth_result(rd_auth_status st, uint8_t *buf, size_t cap, size_t *out_len);
+rd_err rd_proto_read_auth_result(const uint8_t *p, size_t len, rd_auth_status *out);
 
 /*
  * VIDEO_H264 sem cópia extra: o encoder escreve o bitstream direto em

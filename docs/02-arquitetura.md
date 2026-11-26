@@ -141,8 +141,16 @@ Detalhes:
 - **Consentimento explícito:** o host vê um diálogo para aceitar ou recusar, com o ID
   verificado do viewer, e um **indicador visível** durante toda a sessão. Ordem: TLS
   → o viewer confirma o host → HELLO → diálogo no host → só então vídeo e input.
-- **Acesso não supervisionado** vem **desligado por padrão**. Quando ligado, a senha é
-  guardada com **Argon2id** (libsodium) e as tentativas são limitadas.
+- **Acesso não supervisionado** (implementado na 0.4) vem **desligado por padrão**.
+  A senha nunca é guardada: só PBKDF2-HMAC-SHA256 com sal de 16 bytes e 600k
+  iterações (~2 s no i3 de teste), num arquivo cifrado por DPAPI. O Argon2id do
+  rascunho exigiria outra biblioteca; o PBKDF2 já vem no mbedTLS. A senha só é
+  enviada DEPOIS da confirmação do ID do host (nunca a um impostor), dentro do TLS.
+  Bloqueio: 5 erros seguidos → 60 s, dobrando até 15 min, sem calcular hash
+  durante o bloqueio. O indicador de sessão aparece sempre, com "entrou COM SENHA".
+- **Várias telas** (0.4): o host lista os monitores (`MONITOR_LIST`), o viewer
+  escolhe (`MONITOR_SELECT`, menu "Telas"); a captura troca de saída DXGI e o mouse
+  usa `MOUSEEVENTF_VIRTUALDESK` (funciona com monitor em coordenada negativa).
 - **Log de auditoria local:** quem conectou, quando e quais canais usou.
 - **Build:** `/guard:cf`, `/DYNAMICBASE`, `/NXCOMPAT`, `/W4`, sem empacotamento.
 

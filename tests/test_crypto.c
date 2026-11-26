@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "rd/crypto/identity.h"
+#include "rd/crypto/password.h"
 #include "rd/crypto/tls.h"
 #include "rd/platform/fs.h"
 #include "rd/platform/net.h"
@@ -207,7 +208,68 @@ static void test_tls_rejects_plaintext(rd_test_ctx *ctx)
     rd_identity_destroy(&srv_id);
 }
 
+static void test_password_hash(rd_test_ctx *ctx)
+{
+    rd_password_record a, b;
+    RD_REQUIRE(ctx, rd_password_record_make("correct horse", 2000, &a) == RD_OK);
+    RD_REQUIRE(ctx, rd_password_record_make("correct horse", 2000, &b) == RD_OK);
+    RD_CHECK(ctx, rd_password_verify(&a, "correct horse"));
+    RD_CHECK(ctx, !rd_password_verify(&a, "correct horsE"));
+    RD_CHECK(ctx, !rd_password_verify(&a, ""));
+    /* Mesma senha, sal diferente => hash diferente (tabelas prontas não servem). */
+    RD_CHECK(ctx, memcmp(a.salt, b.salt, RD_PW_SALT_SIZE) != 0);
+    RD_CHECK(ctx, memcmp(a.hash, b.hash, RD_PW_HASH_SIZE) != 0);
+    /* Iterações absurdas (arquivo adulterado) são recusadas. */
+    rd_password_record bad = a;
+    bad.iterations = 1;
+    RD_CHECK(ctx, !rd_password_verify(&bad, "correct horse"));
+    RD_CHECK(ctx, rd_password_record_make("x", 10, &bad) == RD_ERR_INVALID_ARG);
+
+    /* Custo real (produção): mede para documentar. */
+    uint64_t t0 = rd_time_ms();
+    RD_CHECK(ctx, rd_password_record_make("correct horse", RD_PW_ITERATIONS, &b) == RD_OK);
+    printf("      PBKDF2 %u iterações: %llu ms\n", (unsigned)RD_PW_ITERATIONS,
+           (unsigned long long)(rd_time_ms() - t0));
+}
+
+static void test_unattended_storage(rd_test_ctx *ctx)
+{
+    char path[RD_PATH_MAX];
+    temp_path(path, sizeof path, "rdesk_test_unattended.bin");
+    rd_fs_remove(path);
+    bool enabled = true;
+    rd_password_record rec, back;
+    RD_CHECK(ctx, rd_unattended_load(path, &enabled, &back) == RD_ERR_NOT_FOUND);
+    RD_CHECK(ctx, !enabled);   /* padrão: desligado */
+
+    RD_REQUIRE(ctx, rd_password_record_make("minha senha", 2000, &rec) == RD_OK);
+    RD_REQUIRE(ctx, rd_unattended_save(path, true, &rec) == RD_OK);
+    RD_REQUIRE(ctx, rd_unattended_load(path, &enabled, &back) == RD_OK);
+    RD_CHECK(ctx, enabled && rd_password_verify(&back, "minha senha"));
+    RD_REQUIRE(ctx, rd_unattended_save(path, false, &rec) == RD_OK);
+    RD_CHECK(ctx, rd_unattended_load(path, &enabled, &back) == RD_OK && !enabled);
+
+    /* O arquivo não contém a senha em texto (nem o hash em claro: DPAPI). */
+    uint8_t *data = NULL;
+    size_t len = 0;
+    RD_REQUIRE(ctx, rd_fs_read_file(path, 4096, &data, &len) == RD_OK);
+    bool leaked = false;
+    for (size_t i = 0; i + 5 <= len && !leaked; i++) {
+        leaked = memcmp(data + i, "minha", 5) == 0;
+    }
+    RD_CHECK(ctx, !leaked);
+    free(data);
+    data = NULL;
+
+    static const uint8_t junk[] = "lixo";
+    RD_REQUIRE(ctx, rd_fs_write_file(path, junk, sizeof junk) == RD_OK);
+    RD_CHECK(ctx, rd_unattended_load(path, &enabled, &back) == RD_ERR_CRYPTO && !enabled);
+    rd_fs_remove(path);
+}
+
 static const rd_test_case CASES[] = {
+    { "password_hash",         test_password_hash },
+    { "unattended_storage",    test_unattended_storage },
     { "identity_generate",     test_identity_generate },
     { "identity_persist",      test_identity_persist },
     { "tls_loopback",          test_tls_loopback },

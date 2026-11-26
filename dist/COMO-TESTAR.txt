@@ -1,5 +1,31 @@
-RDesk 0.3 (M3) - teste entre dois PCs Windows 10/11 na mesma rede
+RDesk 0.4 - teste entre dois PCs Windows 10/11 na mesma rede
 =====================================================================
+
+Novo na 0.4
+-----------
+1) VÁRIAS TELAS: se o PC controlado tiver mais de um monitor, a janela de
+   controle ganha o menu "Telas" (no topo). Clique na tela que quer ver e
+   controlar; a marcada é a atual. Monitor plugado/desplugado durante a
+   sessão aparece/some do menu em poucos segundos.
+
+2) ACESSO NÃO SUPERVISIONADO (entrar sem alguém precisar clicar "Sim"):
+   No PC que vai SER controlado:
+     - "Definir senha…" (mínimo 8 caracteres, digitada 2 vezes);
+     - marque "Permitir acesso com senha, sem precisar aceitar" e confirme.
+   No PC que vai CONTROLAR: digite o IP E a senha no campo
+   "Senha (opcional)" e clique em Conectar. Conferir a senha leva ~2 s
+   (é de propósito: deixa adivinhar a senha lento demais).
+   Segurança:
+     - vem DESLIGADO; a senha não é guardada, só uma "impressão" dela
+       (hash PBKDF2), cifrada pelo Windows;
+     - o aviso vermelho "ESTE PC ESTÁ SENDO CONTROLADO" aparece sempre,
+       com "— entrou COM SENHA";
+     - 5 senhas erradas seguidas bloqueiam o acesso por senha por 1 minuto
+       (dobra a cada novo bloqueio, até 15 min); o PC controlado mostra
+       quem errou a senha;
+     - só funciona com o RDesk ABERTO no PC controlado (entrar sem ninguém
+       logado no Windows é o M5).
+   Campo de senha vazio = o jeito de antes (o outro lado clica "Sim").
 
 Novo na 0.3: vídeo em H.264 (usa a placa de vídeo quando disponível) e
 captura de tela pela GPU. A imagem fica bem mais fluida e gasta muito
@@ -73,7 +99,6 @@ Onde ficam os dados
 Limitações conhecidas desta versão de teste
 -------------------------------------------
 - Só a rede local: não funciona pela internet (servidor/relay é o M4).
-- Só o monitor principal do PC controlado.
 - Janelas executadas como administrador (Gerenciador de Tarefas, UAC)
   não recebem mouse/teclado, e a tela do UAC/bloqueio não é transmitida.
   Isso exige o serviço do Windows (M5).

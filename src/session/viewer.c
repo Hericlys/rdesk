@@ -14,13 +14,15 @@
 #include "rd/platform/net.h"
 #include "rd/platform/thread.h"
 
-#define RD_VIEWER_CAPS (RD_CAP_VIDEO_TILES | RD_CAP_INPUT_MOUSE | RD_CAP_INPUT_KEY)
+#define RD_VIEWER_CAPS (RD_CAP_VIDEO_TILES | RD_CAP_INPUT_MOUSE | RD_CAP_INPUT_KEY | \
+                        RD_CAP_MULTI_MONITOR)
 
 enum {
     RD_CONNECT_TIMEOUT_MS = 5000,
     RD_TLS_HANDSHAKE_MS = 10000,
     /* O host só responde depois que o usuário dele clicar em "Sim". */
     RD_CONSENT_TIMEOUT_MS = 60000,
+    RD_AUTH_REPLY_TIMEOUT_MS = 30000,   /* o host calcula o PBKDF2 (~0,5 s) */
     RD_HOST_MAX = 256
 };
 
@@ -54,6 +56,15 @@ struct rd_viewer {
     uint8_t *nv12;
     bool need_key;         /* decoder perdeu o fio: descarta até o próximo keyframe */
     atomic_bool h264_active;
+
+    /* Telas do host: escritas pela rede, lidas pela UI (sob fb_lock, cópia curta). */
+    rd_msg_monitors monitors;
+    bool have_monitors;
+
+    /* Senha do acesso não supervisionado (vazia = pedir aceite). Zerada logo
+     * depois de enviada: não fica na memória durante a sessão. */
+    char password[RD_MAX_PASSWORD + 1];
+    size_t password_len;
 };
 
 static rd_err rd_viewer_send(rd_viewer *v, const uint8_t *buf, size_t len)
@@ -83,16 +94,54 @@ static rd_err rd_viewer_handshake(rd_viewer *v, rd_tls *t)
 
     uint8_t buf[64];
     size_t len = 0;
-    uint64_t caps = RD_VIEWER_CAPS | (v->dec != NULL ? RD_CAP_VIDEO_H264 : 0u);
+    const bool with_password = v->password_len > 0;
+    uint64_t caps = RD_VIEWER_CAPS | (v->dec != NULL ? RD_CAP_VIDEO_H264 : 0u) |
+                    (with_password ? RD_CAP_AUTH_PASSWORD : 0u);
     rd_proto_write_hello(&(rd_msg_hello){ RD_PROTO_VERSION, RD_ROLE_VIEWER, caps },
                          buf, sizeof buf, &len);
     if ((err = rd_tls_send_all(t, buf, len)) != RD_OK) {
         return err;
     }
-    /* Avisa a UI: a partir daqui quem decide é o usuário do OUTRO computador. */
-    v->cb.event(v->cb.user, RD_VIEWER_AWAITING_CONSENT, RD_OK);
 
     rd_msg_header hdr;
+    if (with_password) {
+        /* Senha só vai DEPOIS de confirmarmos a identidade do host (acima):
+         * nunca entregamos a senha a um impostor. E vai dentro do TLS. */
+        uint8_t abuf[RD_PROTO_HEADER_SIZE + 1 + RD_MAX_PASSWORD];
+        err = rd_proto_write_auth(v->password, v->password_len, abuf, sizeof abuf, &len);
+        if (err == RD_OK) {
+            err = rd_tls_send_all(t, abuf, len);
+        }
+        memset(abuf, 0, sizeof abuf);
+        memset(v->password, 0, sizeof v->password);
+        v->password_len = 0;
+        if (err != RD_OK) {
+            return err;
+        }
+        v->cb.event(v->cb.user, RD_VIEWER_AUTHENTICATING, RD_OK);
+        rd_auth_status st = RD_AUTH_WRONG;
+        if ((err = rd_msg_recv(t, &hdr, buf, sizeof buf, RD_AUTH_REPLY_TIMEOUT_MS)) != RD_OK) {
+            return err;
+        }
+        if (hdr.type != RD_MSG_AUTH_RESULT || rd_proto_read_auth_result(buf, hdr.length, &st) != RD_OK) {
+            return RD_ERR_PROTOCOL;
+        }
+        if (st == RD_AUTH_WRONG) {
+            return RD_ERR_AUTH;
+        }
+        if (st == RD_AUTH_LOCKED) {
+            return RD_ERR_LOCKED;
+        }
+        if (st == RD_AUTH_DISABLED) {
+            /* Lá o acesso não supervisionado está desligado: cai no aceite manual. */
+            v->cb.event(v->cb.user, RD_VIEWER_AWAITING_CONSENT, RD_ERR_DENIED);
+        }
+        /* RD_AUTH_OK: o HELLO do host vem logo em seguida, sem pedido de aceite. */
+    } else {
+        /* Avisa a UI: a partir daqui quem decide é o usuário do OUTRO computador. */
+        v->cb.event(v->cb.user, RD_VIEWER_AWAITING_CONSENT, RD_OK);
+    }
+
     err = rd_msg_recv(t, &hdr, buf, sizeof buf, RD_CONSENT_TIMEOUT_MS);
     if (err != RD_OK) {
         /* O host fecha a conexão sem responder quando o usuário recusa. */
@@ -289,6 +338,15 @@ static rd_err rd_viewer_run(rd_viewer *v)
             err = rd_viewer_on_frame(v, comp, buf, hdr.length);
         } else if (hdr.type == RD_MSG_VIDEO_H264) {
             err = rd_viewer_on_h264(v, buf, hdr.length);
+        } else if (hdr.type == RD_MSG_MONITOR_LIST) {
+            rd_msg_monitors m;
+            if ((err = rd_proto_read_monitors(buf, hdr.length, &m)) == RD_OK) {
+                rd_mutex_lock(v->fb_lock);   /* seção curta: copiar ~200 bytes */
+                v->monitors = m;
+                v->have_monitors = true;
+                rd_mutex_unlock(v->fb_lock);
+                v->cb.event(v->cb.user, RD_VIEWER_MONITORS, RD_OK);
+            }
         } else if (hdr.type == RD_MSG_BYE) {
             err = RD_ERR_CLOSED;   /* o host encerrou a sessão */
         }
@@ -318,10 +376,11 @@ static int rd_viewer_thread(void *arg)
 }
 
 rd_err rd_viewer_start(const char *host, uint16_t port, const rd_identity *id,
-                       const rd_viewer_callbacks *cb, rd_viewer **out)
+                       const char *password, const rd_viewer_callbacks *cb, rd_viewer **out)
 {
+    size_t pw_len = password ? strlen(password) : 0;
     if (host == NULL || id == NULL || cb == NULL || cb->event == NULL || cb->verify == NULL ||
-        out == NULL || strlen(host) >= RD_HOST_MAX) {
+        out == NULL || strlen(host) >= RD_HOST_MAX || pw_len > RD_MAX_PASSWORD) {
         return RD_ERR_INVALID_ARG;
     }
     *out = NULL;
@@ -330,6 +389,10 @@ rd_err rd_viewer_start(const char *host, uint16_t port, const rd_identity *id,
         return RD_ERR_NO_MEMORY;
     }
     memcpy(v->host, host, strlen(host) + 1);
+    if (pw_len > 0) {
+        memcpy(v->password, password, pw_len);   /* buffer zerado pelo calloc: já termina em '\0' */
+        v->password_len = pw_len;
+    }
     v->port = port;
     v->id = id;
     v->cb = *cb;
@@ -377,6 +440,7 @@ void rd_viewer_stop(rd_viewer **viewer)
     free(v->fb);
     free(v->fb_back);
     free(v->nv12);
+    memset(v->password, 0, sizeof v->password);   /* caso a conexão tenha caído antes do envio */
     free(v);
     *viewer = NULL;
 }
@@ -384,6 +448,25 @@ void rd_viewer_stop(rd_viewer **viewer)
 bool rd_viewer_is_h264(const rd_viewer *v)
 {
     return v != NULL && atomic_load(&v->h264_active);
+}
+
+bool rd_viewer_get_monitors(rd_viewer *v, rd_msg_monitors *out)
+{
+    rd_mutex_lock(v->fb_lock);
+    bool have = v->have_monitors;
+    if (have) {
+        *out = v->monitors;
+    }
+    rd_mutex_unlock(v->fb_lock);
+    return have;
+}
+
+rd_err rd_viewer_select_monitor(rd_viewer *v, uint8_t index)
+{
+    uint8_t buf[RD_PROTO_HEADER_SIZE + 1];
+    size_t len = 0;
+    rd_err err = rd_proto_write_monitor_select(index, buf, sizeof buf, &len);
+    return err == RD_OK ? rd_viewer_send(v, buf, len) : err;
 }
 
 rd_err rd_viewer_send_mouse(rd_viewer *v, const rd_msg_mouse *m)

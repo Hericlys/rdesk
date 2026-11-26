@@ -38,9 +38,9 @@ struct rd_capture_dxgi {
  * a regra de aliasing). */
 #define RD_RELEASE(p) do { if ((p) != NULL) { (p)->lpVtbl->Release(p); (p) = NULL; } } while (0)
 
-/* Acha a saída (monitor) principal: a que começa em (0,0) no desktop virtual.
- * Em notebooks com duas GPUs ela pode estar em qualquer adaptador. */
-static rd_err rd_find_primary(IDXGIAdapter1 **adapter_out, IDXGIOutput **output_out)
+/* Acha a saída (monitor) que começa em (x, y) no desktop virtual. Em
+ * notebooks com duas GPUs cada tela pode estar num adaptador diferente. */
+static rd_err rd_find_output(LONG x, LONG y, IDXGIAdapter1 **adapter_out, IDXGIOutput **output_out)
 {
     IDXGIFactory1 *factory = NULL;
     if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) {
@@ -53,7 +53,7 @@ static rd_err rd_find_primary(IDXGIAdapter1 **adapter_out, IDXGIOutput **output_
         for (UINT o = 0; IDXGIAdapter1_EnumOutputs(adapter, o, &output) == S_OK; o++) {
             DXGI_OUTPUT_DESC desc;
             if (SUCCEEDED(IDXGIOutput_GetDesc(output, &desc)) && desc.AttachedToDesktop &&
-                desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0) {
+                desc.DesktopCoordinates.left == x && desc.DesktopCoordinates.top == y) {
                 *adapter_out = adapter;   /* posse dos dois passa para quem chamou */
                 *output_out = output;
                 adapter = NULL;
@@ -96,7 +96,7 @@ static rd_err rd_dxgi_duplicate(rd_capture_dxgi *c)
     return RD_OK;
 }
 
-rd_err rd_capture_dxgi_create(rd_capture_dxgi **out)
+rd_err rd_capture_dxgi_create(const rd_monitor_info *mon, rd_capture_dxgi **out)
 {
     rd_capture_dxgi *c = calloc(1, sizeof *c);
     if (c == NULL) {
@@ -104,7 +104,7 @@ rd_err rd_capture_dxgi_create(rd_capture_dxgi **out)
     }
     IDXGIAdapter1 *adapter = NULL;
     IDXGIOutput *output = NULL;
-    rd_err err = rd_find_primary(&adapter, &output);
+    rd_err err = rd_find_output(mon->x, mon->y, &adapter, &output);
     if (err == RD_OK) {
         /* Adaptador explícito exige DRIVER_TYPE_UNKNOWN (regra do D3D11). */
         HRESULT hr = D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,

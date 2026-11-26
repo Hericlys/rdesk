@@ -1,6 +1,7 @@
 #include "rd/proto/proto.h"
 
 #include <stdint.h>
+#include <string.h>
 
 enum {
     HELLO_PAYLOAD = 4 + 2 + 1 + 8,   /* magic, version, role, caps */
@@ -189,6 +190,133 @@ rd_err rd_proto_write_keyframe_req(uint8_t *buf, size_t cap, size_t *out_len)
     rd_writer w = rd_writer_init(buf, cap);
     rd_write_header(&w, RD_CH_VIDEO, RD_MSG_KEYFRAME_REQ, 0);
     return rd_finish(&w, out_len);
+}
+
+/* --- Telas ---------------------------------------------------------------- */
+
+enum { MONITOR_ENTRY = 4 + 4 + 2 + 2 + 1 };   /* x, y, w, h, flags */
+
+/* i32 <-> u32 sem comportamento definido pela implementação. */
+static uint32_t rd_i32_to_u32(int32_t v)
+{
+    return (uint32_t)v;   /* conversão para unsigned é sempre definida (módulo 2^32) */
+}
+
+static int32_t rd_u32_to_i32(uint32_t v)
+{
+    return v <= INT32_MAX ? (int32_t)v : (int32_t)((int64_t)v - 4294967296LL);
+}
+
+rd_err rd_proto_write_monitors(const rd_msg_monitors *m, uint8_t *buf, size_t cap, size_t *out_len)
+{
+    if (m->count == 0 || m->count > RD_MAX_MONITORS || m->current >= m->count) {
+        return RD_ERR_INVALID_ARG;
+    }
+    rd_writer w = rd_writer_init(buf, cap);
+    rd_write_header(&w, RD_CH_VIDEO, RD_MSG_MONITOR_LIST, (uint32_t)(2 + m->count * MONITOR_ENTRY));
+    rd_write_u8(&w, m->count);
+    rd_write_u8(&w, m->current);
+    for (uint8_t i = 0; i < m->count; i++) {
+        rd_write_u32(&w, rd_i32_to_u32(m->mon[i].x));
+        rd_write_u32(&w, rd_i32_to_u32(m->mon[i].y));
+        rd_write_u16(&w, m->mon[i].w);
+        rd_write_u16(&w, m->mon[i].h);
+        rd_write_u8(&w, m->mon[i].primary ? 1u : 0u);
+    }
+    return rd_finish(&w, out_len);
+}
+
+rd_err rd_proto_read_monitors(const uint8_t *p, size_t len, rd_msg_monitors *out)
+{
+    rd_reader r = rd_reader_init(p, len);
+    out->count = rd_read_u8(&r);
+    out->current = rd_read_u8(&r);
+    if (r.failed || out->count == 0 || out->count > RD_MAX_MONITORS || out->current >= out->count ||
+        len != 2u + (size_t)out->count * MONITOR_ENTRY) {
+        return RD_ERR_PROTOCOL;
+    }
+    for (uint8_t i = 0; i < out->count; i++) {
+        rd_monitor_info *mi = &out->mon[i];
+        mi->x = rd_u32_to_i32(rd_read_u32(&r));
+        mi->y = rd_u32_to_i32(rd_read_u32(&r));
+        mi->w = rd_read_u16(&r);
+        mi->h = rd_read_u16(&r);
+        uint8_t flags = rd_read_u8(&r);
+        if (mi->w == 0 || mi->h == 0 || mi->w > RD_MAX_SCREEN_DIM || mi->h > RD_MAX_SCREEN_DIM ||
+            (flags & ~1u) != 0) {
+            return RD_ERR_PROTOCOL;
+        }
+        mi->primary = (flags & 1u) != 0;
+    }
+    return rd_finish_read(&r);
+}
+
+rd_err rd_proto_write_monitor_select(uint8_t index, uint8_t *buf, size_t cap, size_t *out_len)
+{
+    rd_writer w = rd_writer_init(buf, cap);
+    rd_write_header(&w, RD_CH_VIDEO, RD_MSG_MONITOR_SELECT, 1);
+    rd_write_u8(&w, index);
+    return rd_finish(&w, out_len);
+}
+
+rd_err rd_proto_read_monitor_select(const uint8_t *p, size_t len, uint8_t *index)
+{
+    rd_reader r = rd_reader_init(p, len);
+    *index = rd_read_u8(&r);
+    if (rd_finish_read(&r) != RD_OK || *index >= RD_MAX_MONITORS) {
+        return RD_ERR_PROTOCOL;
+    }
+    return RD_OK;
+}
+
+/* --- Senha (acesso não supervisionado) ------------------------------------ */
+
+rd_err rd_proto_write_auth(const char *password, size_t len, uint8_t *buf, size_t cap, size_t *out_len)
+{
+    if (password == NULL || len == 0 || len > RD_MAX_PASSWORD) {
+        return RD_ERR_INVALID_ARG;
+    }
+    rd_writer w = rd_writer_init(buf, cap);
+    rd_write_header(&w, RD_CH_CONTROL, RD_MSG_AUTH, (uint32_t)(1 + len));
+    rd_write_u8(&w, (uint8_t)len);
+    uint8_t *dst = rd_writer_take(&w, len);
+    if (dst != NULL) {
+        memcpy(dst, password, len);
+    }
+    return rd_finish(&w, out_len);
+}
+
+rd_err rd_proto_read_auth(const uint8_t *p, size_t len, char *out, size_t cap)
+{
+    rd_reader r = rd_reader_init(p, len);
+    uint8_t n = rd_read_u8(&r);
+    const uint8_t *src = rd_reader_take(&r, n);
+    if (n == 0 || n > RD_MAX_PASSWORD || src == NULL || cap <= n || rd_finish_read(&r) != RD_OK) {
+        return RD_ERR_PROTOCOL;
+    }
+    memcpy(out, src, n);
+    out[n] = '\0';
+    /* '\0' no meio cortaria a senha em silêncio: recusa. */
+    return memchr(out, '\0', n) == NULL ? RD_OK : RD_ERR_PROTOCOL;
+}
+
+rd_err rd_proto_write_auth_result(rd_auth_status st, uint8_t *buf, size_t cap, size_t *out_len)
+{
+    rd_writer w = rd_writer_init(buf, cap);
+    rd_write_header(&w, RD_CH_CONTROL, RD_MSG_AUTH_RESULT, 1);
+    rd_write_u8(&w, (uint8_t)st);
+    return rd_finish(&w, out_len);
+}
+
+rd_err rd_proto_read_auth_result(const uint8_t *p, size_t len, rd_auth_status *out)
+{
+    rd_reader r = rd_reader_init(p, len);
+    uint8_t v = rd_read_u8(&r);
+    if (rd_finish_read(&r) != RD_OK || v >= RD_AUTH_STATUS_COUNT_) {
+        return RD_ERR_PROTOCOL;
+    }
+    *out = (rd_auth_status)v;
+    return RD_OK;
 }
 
 /* --- VIDEO_H264 ----------------------------------------------------------- */

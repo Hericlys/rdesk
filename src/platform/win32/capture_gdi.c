@@ -125,22 +125,20 @@ void rd_capture_gdi_destroy(rd_capture_gdi **cap)
     *cap = NULL;
 }
 
-rd_err rd_capture_gdi_frame(rd_capture_gdi *c, rd_frame *out)
+rd_err rd_capture_gdi_frame(rd_capture_gdi *c, const rd_monitor_info *mon, rd_frame *out)
 {
-    int w = GetSystemMetrics(SM_CXSCREEN);   /* monitor principal (multi-monitor no M6) */
-    int h = GetSystemMetrics(SM_CYSCREEN);
-    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
-        return RD_ERR_PLATFORM;
-    }
+    int w = mon->w, h = mon->h;
     rd_err err = rd_dib_ensure(&c->dib, (uint32_t)w, (uint32_t)h);
     if (err != RD_OK) {
         return err;
     }
-    /* CAPTUREBLT inclui janelas "layered" (menus, tooltips, sombras). */
-    if (!BitBlt(c->dib.dc, 0, 0, w, h, c->screen_dc, 0, 0, SRCCOPY | CAPTUREBLT)) {
+    /* O DC da tela cobre o desktop VIRTUAL inteiro: copiamos o retângulo do
+     * monitor (que pode começar em coordenada negativa). CAPTUREBLT inclui
+     * janelas "layered" (menus, tooltips, sombras). */
+    if (!BitBlt(c->dib.dc, 0, 0, w, h, c->screen_dc, mon->x, mon->y, SRCCOPY | CAPTUREBLT)) {
         return RD_ERR_PLATFORM;   /* ex.: tela bloqueada/área de trabalho segura */
     }
-    rd_dib_draw_cursor(&c->dib, 0, 0);
+    rd_dib_draw_cursor(&c->dib, mon->x, mon->y);
     rd_dib_to_frame(&c->dib, out);
     return RD_OK;
 }
