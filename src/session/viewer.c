@@ -5,9 +5,12 @@
 #include <string.h>
 
 #include "msg_io.h"
+#include "rd/base/log.h"
+#include "rd/codec/color.h"
 #include "rd/codec/tiles.h"
 #include "rd/crypto/tls.h"
 #include "rd/platform/compress.h"
+#include "rd/platform/h264.h"
 #include "rd/platform/net.h"
 #include "rd/platform/thread.h"
 
@@ -42,6 +45,15 @@ struct rd_viewer {
     rd_mutex *fb_lock;
     uint8_t *fb;
     uint32_t fb_w, fb_h;
+
+    /* H.264: só a thread de rede usa (fora do lock); liberados após o join.
+     * fb_back recebe o frame convertido e troca de lugar com fb sob o lock
+     * (double buffering: a UI nunca espera uma conversão de 1080p). */
+    rd_h264_dec *dec;      /* NULL = este viewer não anunciou H.264 */
+    uint8_t *fb_back;
+    uint8_t *nv12;
+    bool need_key;         /* decoder perdeu o fio: descarta até o próximo keyframe */
+    atomic_bool h264_active;
 };
 
 static rd_err rd_viewer_send(rd_viewer *v, const uint8_t *buf, size_t len)
@@ -71,11 +83,14 @@ static rd_err rd_viewer_handshake(rd_viewer *v, rd_tls *t)
 
     uint8_t buf[64];
     size_t len = 0;
-    rd_proto_write_hello(&(rd_msg_hello){ RD_PROTO_VERSION, RD_ROLE_VIEWER, RD_VIEWER_CAPS },
+    uint64_t caps = RD_VIEWER_CAPS | (v->dec != NULL ? RD_CAP_VIDEO_H264 : 0u);
+    rd_proto_write_hello(&(rd_msg_hello){ RD_PROTO_VERSION, RD_ROLE_VIEWER, caps },
                          buf, sizeof buf, &len);
     if ((err = rd_tls_send_all(t, buf, len)) != RD_OK) {
         return err;
     }
+    /* Avisa a UI: a partir daqui quem decide é o usuário do OUTRO computador. */
+    v->cb.event(v->cb.user, RD_VIEWER_AWAITING_CONSENT, RD_OK);
 
     rd_msg_header hdr;
     err = rd_msg_recv(t, &hdr, buf, sizeof buf, RD_CONSENT_TIMEOUT_MS);
@@ -102,6 +117,14 @@ static rd_err rd_viewer_on_screen(rd_viewer *v, const uint8_t *p, size_t len)
     uint8_t *fresh = calloc((size_t)m.width * m.height, RD_BYTES_PER_PIXEL);
     if (fresh == NULL) {
         return RD_ERR_NO_MEMORY;
+    }
+    if (v->dec != NULL) {
+        /* Buffers do H.264 (só esta thread usa): recriados junto com a resolução. */
+        free(v->fb_back);
+        free(v->nv12);
+        v->fb_back = calloc((size_t)m.width * m.height, RD_BYTES_PER_PIXEL);
+        v->nv12 = (m.width | m.height) & 1u ? NULL : malloc(rd_nv12_size(m.width, m.height));
+        v->need_key = true;
     }
     rd_mutex_lock(v->fb_lock);
     uint8_t *old = v->fb;
@@ -159,12 +182,74 @@ static rd_err rd_viewer_on_frame(rd_viewer *v, rd_compressor *comp, const uint8_
     return RD_OK;
 }
 
+static rd_err rd_viewer_send_ack(rd_viewer *v, uint32_t frame_id)
+{
+    uint8_t ack[16];
+    size_t ack_len = 0;
+    rd_proto_write_ack(frame_id, ack, sizeof ack, &ack_len);
+    return rd_viewer_send(v, ack, ack_len);
+}
+
+static rd_err rd_viewer_on_h264(rd_viewer *v, const uint8_t *p, size_t len)
+{
+    uint32_t frame_id = 0;
+    bool key = false;
+    const uint8_t *data = NULL;
+    size_t data_len = 0;
+    rd_err err = rd_proto_read_h264(p, len, &frame_id, &key, &data, &data_len);
+    if (err != RD_OK || v->dec == NULL || v->fb == NULL || v->fb_back == NULL || v->nv12 == NULL) {
+        return RD_ERR_PROTOCOL;   /* H.264 sem termos anunciado/sem SCREEN_INFO */
+    }
+    atomic_store(&v->h264_active, true);
+
+    bool got = false;
+    if (!v->need_key || key) {
+        err = rd_h264_dec_decode(v->dec, data, data_len, v->nv12, v->fb_w, v->fb_h, &got);
+        if (err == RD_ERR_PROTOCOL || err == RD_ERR_BUSY) {
+            /* Bitstream que o decoder não engoliu: pede um keyframe e segue
+             * (a imagem fica parada um instante, a sessão não cai). */
+            rd_log_write(RD_LOG_WARN, "viewer", "h264 decode failed (%s): requesting keyframe",
+                         rd_err_str(err));
+            v->need_key = true;
+            uint8_t req[RD_PROTO_HEADER_SIZE];
+            size_t req_len = 0;
+            rd_proto_write_keyframe_req(req, sizeof req, &req_len);
+            err = rd_viewer_send(v, req, req_len);
+        } else if (err == RD_OK && key) {
+            v->need_key = false;
+        }
+        if (err != RD_OK) {
+            return err;
+        }
+    }
+    if (got) {
+        /* Converte FORA do lock; dentro dele só a troca de dois ponteiros. */
+        rd_nv12_to_bgra(v->nv12, v->fb_w, v->fb_h, v->fb_back, (size_t)v->fb_w * RD_BYTES_PER_PIXEL);
+        rd_mutex_lock(v->fb_lock);
+        uint8_t *shown = v->fb;
+        v->fb = v->fb_back;
+        rd_mutex_unlock(v->fb_lock);
+        v->fb_back = shown;
+    }
+    /* ACK sempre (mesmo sem imagem): o host só manda o próximo depois dele. */
+    if ((err = rd_viewer_send_ack(v, frame_id)) != RD_OK) {
+        return err;
+    }
+    if (got) {
+        v->cb.event(v->cb.user, RD_VIEWER_FRAME, RD_OK);
+    }
+    return RD_OK;
+}
+
 static rd_err rd_viewer_run(rd_viewer *v)
 {
     rd_socket *s = NULL;
     rd_err err = rd_net_connect(v->host, v->port, RD_CONNECT_TIMEOUT_MS, &s);
     if (err != RD_OK) {
-        return err;
+        /* Timeout AQUI significa "o PC nem respondeu" (firewall/IP), diferente de
+         * um timeout mais adiante (ninguém clicou no pedido): códigos separados
+         * para a UI dar o diagnóstico certo. */
+        return err == RD_ERR_TIMEOUT ? RD_ERR_UNREACHABLE : err;
     }
     rd_tls *t = NULL;
     if ((err = rd_tls_create(&s, v->id, RD_TLS_CLIENT, &t)) != RD_OK) {   /* s vira posse do TLS */
@@ -202,6 +287,8 @@ static rd_err rd_viewer_run(rd_viewer *v)
             err = rd_viewer_on_screen(v, buf, hdr.length);
         } else if (hdr.type == RD_MSG_VIDEO_FRAME) {
             err = rd_viewer_on_frame(v, comp, buf, hdr.length);
+        } else if (hdr.type == RD_MSG_VIDEO_H264) {
+            err = rd_viewer_on_h264(v, buf, hdr.length);
         } else if (hdr.type == RD_MSG_BYE) {
             err = RD_ERR_CLOSED;   /* o host encerrou a sessão */
         }
@@ -218,7 +305,13 @@ static rd_err rd_viewer_run(rd_viewer *v)
 static int rd_viewer_thread(void *arg)
 {
     rd_viewer *v = arg;
+    /* O decoder nasce e morre NESTA thread (COM/Media Foundation são por
+     * thread). Sem decoder, simplesmente não anunciamos H.264: o host manda tiles. */
+    if (getenv("RDESK_NO_H264") == NULL && rd_h264_dec_create(&v->dec) != RD_OK) {
+        rd_log_write(RD_LOG_WARN, "viewer", "H.264 decoder unavailable, asking for tiles");
+    }
     rd_err err = rd_viewer_run(v);
+    rd_h264_dec_destroy(&v->dec);
     /* Parada pedida pela UI não é erro (nada de "conexão perdida" na tela). */
     v->cb.event(v->cb.user, RD_VIEWER_CLOSED, atomic_load(&v->stopping) ? RD_OK : err);
     return 0;
@@ -243,6 +336,7 @@ rd_err rd_viewer_start(const char *host, uint16_t port, const rd_identity *id,
     atomic_init(&v->stopping, false);
     atomic_init(&v->tls, NULL);
     atomic_init(&v->ready, false);
+    atomic_init(&v->h264_active, false);
 
     rd_err err = rd_mutex_create(&v->fb_lock);
     if (err == RD_OK) {
@@ -281,8 +375,15 @@ void rd_viewer_stop(rd_viewer **viewer)
     rd_tls_close(&t);   /* seguro: nenhuma outra thread usa mais a conexão */
     rd_mutex_destroy(&v->fb_lock);
     free(v->fb);
+    free(v->fb_back);
+    free(v->nv12);
     free(v);
     *viewer = NULL;
+}
+
+bool rd_viewer_is_h264(const rd_viewer *v)
+{
+    return v != NULL && atomic_load(&v->h264_active);
 }
 
 rd_err rd_viewer_send_mouse(rd_viewer *v, const rd_msg_mouse *m)

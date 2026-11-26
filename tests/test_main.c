@@ -4,6 +4,8 @@
 #include "rd_test.h"
 
 #ifdef _WIN32
+#include <windows.h>
+
 #include "rd/crypto/crypto.h"
 #include "rd/platform/net.h"
 #endif
@@ -23,8 +25,10 @@ static const rd_suite SUITES[] = {
     { "proto", rd_tests_proto },
     { "tiles", rd_tests_tiles },
     { "trust", rd_tests_trust },
+    { "color", rd_tests_color },
 #ifdef _WIN32
     { "crypto",  rd_tests_crypto  },
+    { "video",   rd_tests_video   },
     { "session", rd_tests_session },
 #endif
 };
@@ -34,6 +38,8 @@ static const rd_suite SUITES[] = {
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
+    /* Mesmo modo de DPI do rdesk.exe (manifesto): captura em resolução real. */
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     /* Inicialização global uma vez por processo (como a app faz no WinMain). */
     if (rd_net_init() != RD_OK || rd_crypto_init() != RD_OK) {
         fprintf(stderr, "falha ao inicializar rede/cripto\n");

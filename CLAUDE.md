@@ -39,6 +39,10 @@ Camadas: `core` (C puro) → `platform` (APIs do SO) → `crypto` (TLS 1.3 + ide
 conhece o mbedTLS) → `session` (host/viewer) → `apps/rdesk` (UI Win32).
 `third_party/mbedtls` é código de terceiros vendorizado (3.6 LTS): não editar; ajustes de
 configuração ficam em `third_party/mbedtls_config/`.
+Variáveis de diagnóstico (M3): `RDESK_CAPTURE=gdi` (força GDI), `RDESK_H264_SW=1` (força encoder
+de software), `RDESK_NO_H264=1` (viewer não anuncia H.264 → tiles). O teste `integration.video`
+cobre captura e H.264 HW/SW e imprime a medição de 1080p. A release não tem preset de ctest:
+rode `build/release/tests/rd_core_tests.exe`.
 O teste `integration.session` abre host+viewer reais em 127.0.0.1 e precisa de sessão interativa.
 
 Os presets ligam `-Werror`: o código precisa compilar sem nenhum aviso. TSan (`tsan`) só no Linux/WSL.

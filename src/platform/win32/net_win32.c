@@ -153,9 +153,21 @@ static rd_err rd_connect_one(const struct addrinfo *ai, uint32_t timeout_ms, SOC
                               .tv_usec = (long)(timeout_ms % 1000u) * 1000L };
         int n = select(0, NULL, &wr, &ex, &tv);
         if (n == 0) {
-            result = RD_ERR_TIMEOUT;
+            result = RD_ERR_TIMEOUT;     /* nenhuma resposta: firewall descartando ou IP errado */
         } else if (n > 0 && FD_ISSET(s, &wr)) {
             result = RD_OK;
+        } else if (n > 0) {
+            /* A conexão falhou: o motivo exato está em SO_ERROR. Distinguir
+             * "recusada" de "sem resposta" diz ao usuário ONDE está o problema. */
+            int so_err = 0;
+            int so_len = sizeof so_err;
+            getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &so_len);
+            if (so_err == WSAECONNREFUSED) {
+                result = RD_ERR_NOT_FOUND;   /* o PC respondeu, mas nada escuta na porta */
+            } else if (so_err == WSAEHOSTUNREACH || so_err == WSAENETUNREACH ||
+                       so_err == WSAETIMEDOUT) {
+                result = RD_ERR_TIMEOUT;
+            }
         }
     }
 

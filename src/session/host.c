@@ -6,19 +6,26 @@
 
 #include "msg_io.h"
 #include "rd/base/log.h"
+#include "rd/codec/color.h"
 #include "rd/codec/tiles.h"
 #include "rd/crypto/tls.h"
 #include "rd/platform/capture.h"
 #include "rd/platform/compress.h"
+#include "rd/platform/h264.h"
 #include "rd/platform/input.h"
 #include "rd/platform/net.h"
 #include "rd/platform/thread.h"
 #include "rd/proto/proto.h"
 
-#define RD_HOST_CAPS (RD_CAP_VIDEO_TILES | RD_CAP_INPUT_MOUSE | RD_CAP_INPUT_KEY)
+#define RD_HOST_CAPS (RD_CAP_VIDEO_TILES | RD_CAP_VIDEO_H264 | RD_CAP_INPUT_MOUSE | RD_CAP_INPUT_KEY)
 
 enum {
-    RD_FRAME_INTERVAL_MS = 33,      /* ~30 fps */
+    RD_FPS = 30,
+    RD_FRAME_INTERVAL_MS = 1000 / RD_FPS,
+    /* Depois de uma mudança, mais N frames mesmo com a tela parada: o H.264 é
+     * com perdas e esses frames extras "refinam" a imagem até o texto ficar
+     * nítido. Sem isso, a última imagem enviada ficaria levemente borrada. */
+    RD_SETTLE_FRAMES = 10,
     RD_TLS_HANDSHAKE_MS = 10000,
     /* Do fim do TLS até o HELLO: o usuário do viewer pode estar conferindo o
      * nosso ID num diálogo. Passado isso, desistimos da conexão. */
@@ -45,6 +52,7 @@ typedef struct rd_host_rx {
     rd_event *ack;
     _Atomic uint32_t screen_w;   /* atualizados pela sessão ao mudar resolução */
     _Atomic uint32_t screen_h;
+    atomic_bool want_key;        /* o viewer pediu keyframe (decoder perdeu o fio) */
     atomic_bool done;
     rd_err err;                  /* escrito só por esta thread; lido após o join */
 } rd_host_rx;
@@ -77,6 +85,8 @@ static int rd_host_rx_thread(void *arg)
             rd_input_key(&k);
         } else if (hdr.type == RD_MSG_VIDEO_ACK) {
             rd_event_set(rx->ack);
+        } else if (hdr.type == RD_MSG_KEYFRAME_REQ) {
+            atomic_store(&rx->want_key, true);
         } else if (hdr.type == RD_MSG_BYE) {
             rx->err = RD_OK;   /* o viewer encerrou normalmente */
             break;
@@ -91,21 +101,35 @@ static int rd_host_rx_thread(void *arg)
 /* --- Recursos de vídeo, recriados só quando a resolução muda ------------ */
 typedef struct rd_video_bufs {
     uint32_t w, h;
-    uint8_t *prev;        /* último frame enviado (base do diff) */
+    uint8_t *prev;        /* último frame visto (base da detecção de mudanças) */
     rd_rect *tiles;
-    uint8_t *msg;         /* mensagem VIDEO_FRAME montada no lugar */
+    uint8_t *msg;         /* mensagem de vídeo montada no lugar (tiles ou H.264) */
     size_t msg_cap;
+    /* H.264 (NULL = modo tiles): */
+    rd_h264_enc *enc;
+    uint8_t *nv12;
+    uint32_t enc_w, enc_h;   /* dimensões PARES (exigência do 4:2:0) */
 } rd_video_bufs;
 
 static void rd_video_bufs_free(rd_video_bufs *b)
 {
+    rd_h264_enc_destroy(&b->enc);
     free(b->prev);
     free(b->tiles);
     free(b->msg);
+    free(b->nv12);
     memset(b, 0, sizeof *b);   /* zera ponteiros e dimensões juntos */
 }
 
-static rd_err rd_video_bufs_resize(rd_video_bufs *b, uint32_t w, uint32_t h)
+/* Taxa proporcional à área: ~0,15 bit por pixel a 30 fps (1080p ~ 9 Mbit/s).
+ * Generosa para LAN: o gargalo de nitidez em tela de computador é o texto. */
+static uint32_t rd_bitrate_kbps(uint32_t w, uint32_t h)
+{
+    uint64_t kbps = (uint64_t)w * h * RD_FPS * 15 / 100 / 1000;
+    return (uint32_t)(kbps < 2000 ? 2000 : (kbps > 25000 ? 25000 : kbps));
+}
+
+static rd_err rd_video_bufs_resize(rd_video_bufs *b, uint32_t w, uint32_t h, bool want_h264)
 {
     rd_video_bufs_free(b);
     b->prev = malloc((size_t)w * h * RD_BYTES_PER_PIXEL);
@@ -118,7 +142,37 @@ static rd_err rd_video_bufs_resize(rd_video_bufs *b, uint32_t w, uint32_t h)
     }
     b->w = w;
     b->h = h;
+
+    if (want_h264 && w >= 64 && h >= 64) {
+        rd_h264_enc_params p = { .width = w & ~1u, .height = h & ~1u, .fps = RD_FPS,
+                                 .bitrate_kbps = rd_bitrate_kbps(w, h), .allow_hw = true };
+        b->nv12 = malloc(rd_nv12_size(p.width, p.height));
+        if (b->nv12 != NULL && rd_h264_enc_create(&p, &b->enc) == RD_OK) {
+            b->enc_w = p.width;
+            b->enc_h = p.height;
+            rd_log_write(RD_LOG_INFO, "host", "video: H.264 %s (%s) %ux%u @ %u kbit/s",
+                         rd_h264_enc_name(b->enc), rd_h264_enc_is_hw(b->enc) ? "HW" : "SW",
+                         p.width, p.height, p.bitrate_kbps);
+        } else {
+            /* Sem encoder utilizável: a sessão segue com tiles (nunca fica sem imagem). */
+            free(b->nv12);
+            b->nv12 = NULL;
+            rd_log_write(RD_LOG_WARN, "host", "video: H.264 unavailable, using tiles");
+        }
+    }
     return RD_OK;
+}
+
+/* Detecta o que mudou e atualiza `prev` (no caminho H.264 a imagem inteira é
+ * codificada; os tiles só dizem SE vale a pena codificar). */
+static size_t rd_track_changes(rd_video_bufs *b, const rd_frame *f, bool full)
+{
+    size_t n = rd_tiles_diff(full ? NULL : b->prev, f->pixels, f->stride, f->width, f->height,
+                             b->tiles, rd_tiles_grid_count(f->width, f->height));
+    for (size_t i = 0; i < n; i++) {
+        rd_tile_copy(b->prev, (size_t)b->w * RD_BYTES_PER_PIXEL, f->pixels, f->stride, b->tiles[i]);
+    }
+    return n;
 }
 
 /* Monta um VIDEO_FRAME com os tiles alterados e atualiza `prev`. */
@@ -168,7 +222,7 @@ static bool rd_session_should_stop(rd_host *h, rd_host_rx *rx)
  * (comprovado pela chave) para mostrar ao usuário. Daqui só sai o próprio
  * handshake: o nosso HELLO vai depois do "sim".
  */
-static rd_err rd_host_greet(rd_tls *t, char peer_id[RD_ID_STR_SIZE])
+static rd_err rd_host_greet(rd_tls *t, char peer_id[RD_ID_STR_SIZE], uint64_t *peer_caps)
 {
     rd_err err = rd_tls_handshake(t, RD_TLS_HANDSHAKE_MS);
     if (err != RD_OK) {
@@ -188,10 +242,58 @@ static rd_err rd_host_greet(rd_tls *t, char peer_id[RD_ID_STR_SIZE])
         hello.role != RD_ROLE_VIEWER) {
         return RD_ERR_PROTOCOL;
     }
+    *peer_caps = hello.caps;
     return RD_OK;
 }
 
-static rd_err rd_host_session(rd_host *h, rd_tls *t)
+/* Envia uma mensagem de vídeo e espera o ACK (controle de fluxo): só
+ * capturamos o próximo frame depois que o viewer confirmou este. Sem isso,
+ * numa rede lenta os frames se acumulariam nos buffers e o viewer veria a
+ * tela com segundos de atraso. */
+static rd_err rd_send_video(rd_host *h, rd_host_rx *rx, rd_tls *t, const uint8_t *msg, size_t len)
+{
+    rd_err err = rd_tls_send_all(t, msg, len);
+    while (err == RD_OK && !rd_session_should_stop(h, rx) && rd_event_wait(rx->ack, 100) != RD_OK) {
+    }
+    return err;
+}
+
+/* Um passo do caminho H.264: codifica se mudou algo (ou se está "assentando"). */
+static rd_err rd_h264_step(rd_host *h, rd_host_rx *rx, rd_tls *t, rd_video_bufs *vb,
+                           const rd_frame *f, bool full, int *settle, uint32_t *frame_id)
+{
+    size_t changed = rd_track_changes(vb, f, full);
+    if (changed > 0) {
+        *settle = RD_SETTLE_FRAMES;
+    }
+    bool key = atomic_exchange(&rx->want_key, false) || full;
+    if (changed == 0 && *settle == 0 && !key) {
+        return RD_OK;   /* tela parada e já nítida: nada a enviar */
+    }
+    if (changed == 0 && *settle > 0) {
+        (*settle)--;
+    }
+
+    rd_bgra_to_nv12(f->pixels, f->stride, vb->enc_w, vb->enc_h, vb->nv12);
+    size_t len = 0;
+    bool is_key = false;
+    rd_err err = rd_h264_enc_encode(vb->enc, vb->nv12, key, vb->msg + RD_PROTO_H264_PREFIX,
+                                    vb->msg_cap - RD_PROTO_H264_PREFIX, &len, &is_key);
+    if (err == RD_ERR_FULL) {
+        atomic_store(&rx->want_key, true);   /* frame gigante descartado: recomeça num keyframe */
+        return RD_OK;
+    }
+    if (err != RD_OK || len == 0) {
+        return err;
+    }
+    if ((err = rd_proto_h264_prefix(vb->msg, vb->msg_cap, *frame_id, is_key, len)) != RD_OK) {
+        return err;
+    }
+    (*frame_id)++;
+    return rd_send_video(h, rx, t, vb->msg, RD_PROTO_H264_PREFIX + len);
+}
+
+static rd_err rd_host_session(rd_host *h, rd_tls *t, uint64_t peer_caps)
 {
     uint8_t hello[64];
     size_t hello_len = 0;
@@ -208,6 +310,9 @@ static rd_err rd_host_session(rd_host *h, rd_tls *t)
     rd_thread *rx_thread = NULL;
     rd_video_bufs vb = { 0 };
     atomic_init(&rx.done, false);
+    atomic_init(&rx.want_key, false);
+    /* H.264 só se o viewer anunciou que decodifica; senão tiles (viewer M2). */
+    const bool want_h264 = (peer_caps & RD_CAP_VIDEO_H264) != 0;
 
     if ((err = rd_capture_create(&cap)) != RD_OK ||
         (err = rd_compressor_create(&comp)) != RD_OK ||
@@ -217,7 +322,9 @@ static rd_err rd_host_session(rd_host *h, rd_tls *t)
     }
 
     uint32_t frame_id = 0;
+    int settle = 0;
     bool full = true;
+    const char *backend = NULL;
     while (!rd_session_should_stop(h, &rx)) {
         uint64_t t0 = rd_time_ms();
         rd_frame f;
@@ -225,39 +332,41 @@ static rd_err rd_host_session(rd_host *h, rd_tls *t)
             rd_sleep_ms(100);   /* ex.: tela do UAC/bloqueio: tenta de novo */
             continue;
         }
+        if (backend != rd_capture_backend(cap)) {   /* texto estático: comparar ponteiro basta */
+            backend = rd_capture_backend(cap);
+            rd_log_write(RD_LOG_INFO, "host", "capture: %s", backend);
+        }
 
         if (f.width != vb.w || f.height != vb.h) {
-            if ((err = rd_video_bufs_resize(&vb, f.width, f.height)) != RD_OK) {
+            if ((err = rd_video_bufs_resize(&vb, f.width, f.height, want_h264)) != RD_OK) {
                 break;
             }
-            atomic_store(&rx.screen_w, f.width);
-            atomic_store(&rx.screen_h, f.height);
+            /* Em H.264 a imagem tem dimensões pares (corta no máx. 1 pixel). */
+            uint32_t sw = vb.enc ? vb.enc_w : f.width, sh = vb.enc ? vb.enc_h : f.height;
+            atomic_store(&rx.screen_w, sw);
+            atomic_store(&rx.screen_h, sh);
             uint8_t msg[16];
             size_t len = 0;
-            rd_proto_write_screen(&(rd_msg_screen){ (uint16_t)f.width, (uint16_t)f.height },
-                                  msg, sizeof msg, &len);
+            rd_proto_write_screen(&(rd_msg_screen){ (uint16_t)sw, (uint16_t)sh }, msg, sizeof msg, &len);
             if ((err = rd_tls_send_all(t, msg, len)) != RD_OK) {
                 break;
             }
-            full = true;   /* resolução nova: manda a tela inteira */
+            full = true;   /* resolução nova: tela inteira / keyframe */
         }
 
-        size_t msg_len = 0, tiles = 0;
-        if ((err = rd_build_frame(&vb, &f, full, frame_id, comp, &msg_len, &tiles)) != RD_OK) {
-            break;
+        if (vb.enc != NULL) {
+            err = rd_h264_step(h, &rx, t, &vb, &f, full, &settle, &frame_id);
+        } else {
+            size_t msg_len = 0, tiles = 0;
+            err = rd_build_frame(&vb, &f, full, frame_id, comp, &msg_len, &tiles);
+            if (err == RD_OK && tiles > 0) {
+                frame_id++;
+                err = rd_send_video(h, &rx, t, vb.msg, msg_len);
+            }
         }
         full = false;
-
-        if (tiles > 0) {
-            if ((err = rd_tls_send_all(t, vb.msg, msg_len)) != RD_OK) {
-                break;
-            }
-            frame_id++;
-            /* Controle de fluxo: só captura o próximo frame depois do ACK.
-             * Sem isso, numa rede lenta os frames se acumulariam nos buffers
-             * e o viewer veria a tela com segundos de atraso. */
-            while (!rd_session_should_stop(h, &rx) && rd_event_wait(rx.ack, 100) != RD_OK) {
-            }
+        if (err != RD_OK) {
+            break;
         }
 
         uint64_t elapsed = rd_time_ms() - t0;
@@ -277,8 +386,10 @@ cleanup:
     rd_tls_shutdown(t);   /* destrava o recv da thread rx */
     if (rx_thread != NULL) {
         rd_thread_join(&rx_thread, NULL);
-        if (err == RD_OK) {
-            err = rx.err;   /* o motivo do fim veio do lado do viewer */
+        /* O motivo do fim veio do viewer. Se ele mandou BYE (rx.err == OK), o
+         * fim é normal mesmo que um envio nosso tenha falhado logo depois. */
+        if (err == RD_OK || rx.err == RD_OK) {
+            err = rx.err;
         }
     }
     rd_video_bufs_free(&vb);
@@ -315,7 +426,8 @@ static void rd_host_handle(rd_host *h, rd_socket *s, const char *peer)
     }
 
     char peer_id[RD_ID_STR_SIZE] = "";
-    rd_err err = rd_host_greet(t, peer_id);
+    uint64_t peer_caps = 0;
+    rd_err err = rd_host_greet(t, peer_id, &peer_caps);
     if (err != RD_OK) {
         /* Sem evento para a UI: pode ser só um scanner de portas ou um RDesk antigo. */
         rd_log_write(RD_LOG_INFO, "host", "handshake with %s failed: %s", peer, rd_err_str(err));
@@ -325,7 +437,7 @@ static void rd_host_handle(rd_host *h, rd_socket *s, const char *peer)
             h->cb.event(h->cb.user, RD_HOST_REJECTED, peer, peer_id, RD_ERR_DENIED);
         } else {
             h->cb.event(h->cb.user, RD_HOST_SESSION_STARTED, peer, peer_id, RD_OK);
-            err = rd_host_session(h, t);
+            err = rd_host_session(h, t, peer_caps);
             rd_log_write(RD_LOG_INFO, "host", "session with %s ended: %s", peer, rd_err_str(err));
             h->cb.event(h->cb.user, RD_HOST_SESSION_ENDED, peer, peer_id, err);
         }

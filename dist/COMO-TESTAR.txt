@@ -1,8 +1,14 @@
-RDesk 0.2 (M2) - teste entre dois PCs Windows 10/11 na mesma rede
+RDesk 0.3 (M3) - teste entre dois PCs Windows 10/11 na mesma rede
 =====================================================================
 
-IMPORTANTE: os dois PCs precisam desta MESMA versão (0.2). A 0.1 (M1) não
-conecta com a 0.2, porque agora tudo é criptografado.
+Novo na 0.3: vídeo em H.264 (usa a placa de vídeo quando disponível) e
+captura de tela pela GPU. A imagem fica bem mais fluida e gasta muito
+menos rede. O título da janela de controle mostra o modo em uso:
+"· H.264" (novo) ou "· tiles" (modo antigo, usado automaticamente se o
+H.264 não estiver disponível naquele PC).
+
+Compatibilidade: a 0.3 conecta com a 0.2 (aí o vídeo usa tiles). A 0.1
+não conecta com nenhuma das duas (não tinha criptografia).
 
 1. Copie o rdesk.exe para os dois computadores (pendrive, rede, etc.).
    Não precisa instalar nada.
@@ -11,6 +17,11 @@ conecta com a 0.2, porque agora tudo é criptografado.
    - Na primeira vez, o Windows pode perguntar sobre o Firewall:
      marque "Redes privadas" e clique em "Permitir acesso".
      (Se negar, o PC não vai receber conexões.)
+   - Se um PC conecta no outro mas o contrário dá "O outro computador NÃO
+     RESPONDEU", é o Firewall do PC que não responde. Nele: Painel de
+     Controle > Firewall do Windows Defender > Permitir um aplicativo >
+     Alterar configurações > rdesk.exe: marque Domínio, Particular E
+     Público. (Caso real do teste: estava liberado só em "Domínio".)
    - O Windows SmartScreen pode avisar que o app não é reconhecido
      (o exe não é assinado digitalmente). Clique em "Mais informações"
      > "Executar assim mesmo".
@@ -22,9 +33,12 @@ conecta com a 0.2, porque agora tudo é criptografado.
 
 4. No PC que vai CONTROLAR, digite esse IP e clique em "Conectar".
 
-5. Na PRIMEIRA conexão, o PC que controla mostra "Primeira conexão" com o
-   ID do outro PC. Confira se é EXATAMENTE o ID mostrado na tela do PC
-   controlado e clique em "Sim". Nas próximas vezes ele não pergunta mais.
+5. Na PRIMEIRA conexão, o PC QUE CONTROLA mostra, na frente da janela de
+   controle, "Primeira conexão" com o ID do outro PC. Confira se é
+   EXATAMENTE o ID mostrado na tela do PC controlado e clique em "Sim".
+   ATENÇÃO: o pedido de acesso só aparece no outro PC DEPOIS desse "Sim".
+   Nas próximas vezes ele não pergunta mais e o pedido aparece direto.
+   O centro da janela de controle sempre diz em que etapa está.
 
 6. No PC controlado, aparece o pedido de acesso, agora com o ID de quem
    está pedindo. Clique em "Sim". A janela principal fica com o aviso em
@@ -40,6 +54,15 @@ Teste da proteção (opcional)
 - Para simular "identidade mudou": no PC controlado, feche o RDesk, apague
   %LOCALAPPDATA%\RDesk\identity.bin e abra de novo (ele ganha um ID novo).
   Ao conectar de novo pelo mesmo IP, o outro PC mostra o alerta vermelho.
+
+O que observar no teste de vídeo (M3)
+-------------------------------------
+- Arraste janelas e role páginas: deve ficar fluido (até 30 quadros/s).
+- Depois de parar de mexer, o texto fica nítido em meio segundo.
+- Abra um vídeo do YouTube no PC controlado: deve rodar sem travar
+  (a qualidade cai um pouco em movimento, é normal no H.264).
+- Para comparar com o modo antigo, abra um prompt no PC que CONTROLA e
+  rode:  set RDESK_NO_H264=1  e depois  rdesk.exe  (a janela mostra "tiles").
 
 Onde ficam os dados
 -------------------

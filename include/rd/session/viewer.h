@@ -23,6 +23,7 @@
 #include "rd/proto/proto.h"
 
 typedef enum rd_viewer_event {
+    RD_VIEWER_AWAITING_CONSENT,   /* ID confirmado, pedido enviado: esperando o "sim" lá */
     RD_VIEWER_CONNECTED,   /* handshake concluído e acesso aceito */
     RD_VIEWER_RESIZED,     /* resolução do host mudou */
     RD_VIEWER_FRAME,       /* framebuffer atualizado */
@@ -57,5 +58,8 @@ rd_err rd_viewer_send_key(rd_viewer *v, const rd_msg_key *k);
  */
 bool rd_viewer_lock_frame(rd_viewer *v, const uint8_t **pixels, uint32_t *w, uint32_t *h);
 void rd_viewer_unlock_frame(rd_viewer *v);
+
+/* true depois que o primeiro frame H.264 chegou (para mostrar na UI/testes). */
+bool rd_viewer_is_h264(const rd_viewer *v);
 
 #endif /* RD_SESSION_VIEWER_H */

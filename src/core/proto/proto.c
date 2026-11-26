@@ -184,6 +184,45 @@ rd_err rd_proto_write_bye(uint8_t *buf, size_t cap, size_t *out_len)
     return rd_finish(&w, out_len);
 }
 
+rd_err rd_proto_write_keyframe_req(uint8_t *buf, size_t cap, size_t *out_len)
+{
+    rd_writer w = rd_writer_init(buf, cap);
+    rd_write_header(&w, RD_CH_VIDEO, RD_MSG_KEYFRAME_REQ, 0);
+    return rd_finish(&w, out_len);
+}
+
+/* --- VIDEO_H264 ----------------------------------------------------------- */
+
+rd_err rd_proto_h264_prefix(uint8_t *buf, size_t cap, uint32_t frame_id, bool key, size_t data_len)
+{
+    const size_t payload_fixed = RD_PROTO_H264_PREFIX - RD_PROTO_HEADER_SIZE;
+    if (data_len == 0 || data_len > RD_PROTO_MAX_PAYLOAD - payload_fixed ||
+        cap < RD_PROTO_H264_PREFIX + data_len) {
+        return RD_ERR_INVALID_ARG;
+    }
+    rd_writer w = rd_writer_init(buf, RD_PROTO_H264_PREFIX);
+    rd_write_header(&w, RD_CH_VIDEO, RD_MSG_VIDEO_H264, (uint32_t)(payload_fixed + data_len));
+    rd_write_u32(&w, frame_id);
+    rd_write_u8(&w, key ? RD_H264_FLAG_KEY : 0u);
+    return w.failed ? RD_ERR_FULL : RD_OK;
+}
+
+rd_err rd_proto_read_h264(const uint8_t *p, size_t len, uint32_t *frame_id, bool *key,
+                          const uint8_t **data, size_t *data_len)
+{
+    rd_reader r = rd_reader_init(p, len);
+    *frame_id = rd_read_u32(&r);
+    uint8_t flags = rd_read_u8(&r);
+    /* Flags desconhecidas = mensagem de outra versão/malformada: recusa. */
+    if (r.failed || r.pos >= r.len || (flags & ~RD_H264_FLAG_KEY) != 0) {
+        return RD_ERR_PROTOCOL;
+    }
+    *key = (flags & RD_H264_FLAG_KEY) != 0;
+    *data = p + r.pos;
+    *data_len = r.len - r.pos;
+    return RD_OK;
+}
+
 /* --- VIDEO_FRAME: escrita ------------------------------------------------- */
 
 size_t rd_proto_frame_max_size(uint32_t width, uint32_t height)

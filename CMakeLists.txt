@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(rdesk
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "RDesk - remote desktop in C17"
     LANGUAGES C)
 
@@ -29,6 +29,7 @@ add_library(rd_core STATIC
     src/core/base/ring.c
     src/core/base/log.c
     src/core/codec/tiles.c
+    src/core/codec/color.c
     src/core/proto/proto.c
     src/core/trust/known_hosts.c
 )
@@ -57,7 +58,10 @@ if(WIN32)
     add_library(rd_platform STATIC
         src/platform/win32/thread_win32.c
         src/platform/win32/net_win32.c
+        src/platform/win32/capture_win32.c
+        src/platform/win32/capture_dxgi.c
         src/platform/win32/capture_gdi.c
+        src/platform/win32/h264_mf.c
         src/platform/win32/input_win32.c
         src/platform/win32/compress_win32.c
         src/platform/win32/fs_win32.c
@@ -65,7 +69,10 @@ if(WIN32)
     )
     # _WIN32_WINNT=0x0A00: Windows 10+ (o pÃºblico-alvo), libera APIs modernas.
     target_compile_definitions(rd_platform PUBLIC WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-    target_link_libraries(rd_platform PUBLIC ws2_32 cabinet gdi32 user32 crypt32)
+    # d3d11/dxgi: captura DXGI; mfuuid/ole32/oleaut32/strmiids: H.264 (Media Foundation).
+    # mfplat.dll NÃO é linkada: é carregada sob demanda (edições "N" do Windows não a têm).
+    target_link_libraries(rd_platform PUBLIC ws2_32 cabinet gdi32 user32 crypt32
+                          d3d11 dxgi dxguid mfuuid strmiids ole32 oleaut32 uuid)
 else()
     add_library(rd_platform STATIC src/platform/posix/thread_posix.c)
     find_package(Threads REQUIRED)

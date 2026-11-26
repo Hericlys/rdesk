@@ -28,6 +28,8 @@ rd_err rd_net_listen(uint16_t port, rd_socket **out);
 /* Espera até timeout_ms; RD_ERR_TIMEOUT se ninguém conectou. peer recebe o IP. */
 rd_err rd_net_accept(rd_socket *listener, uint32_t timeout_ms, rd_socket **out,
                      char peer[RD_NET_ADDR_MAX]);
+/* RD_ERR_TIMEOUT: sem resposta (firewall descartando, IP errado, PC desligado).
+ * RD_ERR_NOT_FOUND: o PC respondeu "recusado" (nada escutando na porta). */
 rd_err rd_net_connect(const char *host, uint16_t port, uint32_t timeout_ms, rd_socket **out);
 
 rd_err rd_net_send_all(rd_socket *s, const void *buf, size_t len);

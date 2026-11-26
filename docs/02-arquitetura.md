@@ -70,12 +70,25 @@ TSan, e portar para Linux/macOS vira só escrever um novo `platform/`.
   e ao consumidor até o `rd_ring_release()`. Nenhum `malloc` por frame; os buffers são
   alocados uma vez em `rd_video_pipeline_create()`.
 - **Codec:**
-  - MVP: diff de tiles + LZ4, sem perdas. Simples de depurar.
-  - Depois: H.264 via **Media Foundation**, com encoder de hardware (NVENC, QSV ou AMF
-    através do MF), e **OpenH264** (BSD) como fallback de software.
-  - Atrás de uma vtable `rd_encoder_ops`, para trocar o codec sem tocar no pipeline.
-- **Recuperação:** pedido de keyframe quando um pacote se perde (`encoder_reset` /
-  `retransmit` no produto analisado).
+  - MVP (M1): diff de tiles + XPRESS (API de compressão do Windows), sem perdas.
+  - **M3 (implementado):** H.264 via **Media Foundation**, carregado sob demanda
+    (`mfplat.dll`, ausente nas edições "N" do Windows). Tenta o encoder de HARDWARE
+    (Quick Sync, NVENC ou AMF, todos via MF, MFT assíncrono com `IMFAsyncCallback`) e
+    cai para o encoder de software da Microsoft. Assim o OpenH264 não foi necessário.
+  - Conversão BGRX→NV12 (BT.709, faixa completa) em C puro, em ponto fixo (`core/codec/color`).
+  - Baixa latência: sem B-frames, `MF_LOW_LATENCY` no encoder E no decoder (sem isso o
+    decoder segura ~20 frames), CBR proporcional à área (~0,15 bit/pixel).
+  - Só codifica quando a tela muda (diff de tiles), mais 10 frames de "assentamento"
+    depois de cada mudança, para o texto ficar nítido.
+  - Negociado por capacidade (`RD_CAP_VIDEO_H264`): viewer sem decoder recebe tiles.
+- **Captura (M3):** DXGI Desktop Duplication, com GDI como reserva (tela do UAC,
+  monitor girado e o 1º frame logo após criar a duplicação, que vem preto se nada
+  mudou na tela).
+- **Recuperação:** o viewer manda `KEYFRAME_REQ` quando o decoder falha e descarta
+  frames até o próximo keyframe.
+- **Ainda não feito:** viewer em D3D11 (hoje desenha com `StretchDIBits`, CPU) e o
+  pipeline de 3 threads com rings SPSC (hoje captura+codificação rodam numa thread,
+  com controle de fluxo por ACK). Ficam para quando a medição mostrar gargalo.
 
 ## 4. Rede
 
@@ -167,7 +180,7 @@ void   rd_ring_destroy(rd_ring **ring);  /* zera *ring (evita use-after-free) */
 | **M0** | CMake, `core/base` (arena, ring, log, err, bytes), testes + ASan/UBSan | infraestrutura |
 | **M1** | LAN sem criptografia: captura DXGI → tiles+LZ4 → TCP → viewer GDI; mouse/teclado de volta | o pipeline inteiro |
 | **M2** | TLS 1.3 + identidade Ed25519 + diálogo de consentimento | segurança básica |
-| **M3** | H.264 via Media Foundation (HW) + viewer D3D11 + keyframe on loss | latência/banda |
+| **M3** | H.264 via Media Foundation (HW, com fallback SW) + captura DXGI + keyframe sob pedido (viewer D3D11 adiado) | latência/banda |
 | **M4** | `rd_server`: rendezvous + relay + endereço externo; hole punching | fora da LAN |
 | **M5** | Serviço + agente por sessão (UAC/tela de login), clipboard, transferência de arquivos | uso real |
 | **M6** | Áudio WASAPI, multi-monitor, túnel TCP, qualidade adaptativa | paridade de features |

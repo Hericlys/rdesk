@@ -8,6 +8,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "rd/crypto/identity.h"
@@ -118,7 +119,7 @@ static void pair_free(pair *p)
     rd_identity_destroy(&p->viewer_id);
 }
 
-static void test_loopback_session(rd_test_ctx *ctx)
+static void run_loopback(rd_test_ctx *ctx, bool expect_h264)
 {
     host_obs ho = { .allow = true };
     viewer_obs vo = { .trust = true };
@@ -138,6 +139,7 @@ static void test_loopback_session(rd_test_ctx *ctx)
     RD_CHECK(ctx, atomic_load(&vo.verifies) == 1 && atomic_load(&vo.fp_mismatch) == 0);
     RD_CHECK(ctx, atomic_load(&ho.consents) == 1 && atomic_load(&ho.id_mismatch) == 0);
     RD_CHECK(ctx, atomic_load(&vo.connected) == 1);
+    RD_CHECK(ctx, rd_viewer_is_h264(viewer) == expect_h264);   /* codec negociado certo */
 
     const uint8_t *px = NULL;
     uint32_t w = 0, h = 0;
@@ -157,6 +159,20 @@ static void test_loopback_session(rd_test_ctx *ctx)
     rd_host_stop(&host);
     RD_CHECK(ctx, host == NULL);
     pair_free(&p);
+}
+
+/* Caminho principal do M3: o viewer anuncia H.264 e o host codifica. */
+static void test_loopback_session(rd_test_ctx *ctx)
+{
+    run_loopback(ctx, true);
+}
+
+/* Viewer sem decoder (como um RDesk M2): o host cai para tiles e funciona igual. */
+static void test_loopback_tiles_fallback(rd_test_ctx *ctx)
+{
+    _putenv_s("RDESK_NO_H264", "1");
+    run_loopback(ctx, false);
+    _putenv_s("RDESK_NO_H264", "");   /* valor vazio remove a variável */
 }
 
 static void test_rejected_connection(rd_test_ctx *ctx)
@@ -210,6 +226,23 @@ static void test_untrusted_host(rd_test_ctx *ctx)
     pair_free(&p);
 }
 
+/* Nada escutando na porta: o erro tem que ser "recusado" (RD_ERR_NOT_FOUND),
+ * não "sem resposta", para a UI apontar o problema certo ao usuário. */
+static void test_nothing_listening(rd_test_ctx *ctx)
+{
+    viewer_obs vo = { .trust = true };
+    rd_identity *id = NULL;
+    rd_viewer *viewer = NULL;
+    RD_REQUIRE(ctx, rd_identity_generate(&id) == RD_OK);
+    rd_viewer_callbacks vcb = { viewer_cb, verify_cb, &vo };
+    RD_REQUIRE(ctx, rd_viewer_start("127.0.0.1", TEST_PORT + 1, id, &vcb, &viewer) == RD_OK);
+    RD_CHECK(ctx, wait_for(&vo.closed, 1, 10000));
+    RD_CHECK(ctx, atomic_load(&vo.close_err) == RD_ERR_NOT_FOUND);
+    RD_CHECK(ctx, atomic_load(&vo.verifies) == 0);   /* nem chegou a perguntar o ID */
+    rd_viewer_stop(&viewer);
+    rd_identity_destroy(&id);
+}
+
 static void test_port_in_use(rd_test_ctx *ctx)
 {
     host_obs ho = { .allow = false };
@@ -226,8 +259,10 @@ static void test_port_in_use(rd_test_ctx *ctx)
 
 static const rd_test_case CASES[] = {
     { "loopback_session",    test_loopback_session },
+    { "tiles_fallback",      test_loopback_tiles_fallback },
     { "rejected_connection", test_rejected_connection },
     { "untrusted_host",      test_untrusted_host },
+    { "nothing_listening",   test_nothing_listening },
     { "port_in_use",         test_port_in_use },
 };
 

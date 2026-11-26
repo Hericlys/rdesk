@@ -27,6 +27,7 @@ typedef enum rd_err {
     RD_ERR_NOT_FOUND,     /* arquivo/registro inexistente */
     RD_ERR_CRYPTO,        /* falha de TLS/criptografia (handshake, chave inválida...) */
     RD_ERR_UNTRUSTED,     /* identidade do outro lado não foi confirmada pelo usuário */
+    RD_ERR_UNREACHABLE,   /* o outro PC não respondeu à conexão (firewall, IP errado, desligado) */
     RD_ERR_COUNT_         /* sentinela: manter por último */
 } rd_err;
 

@@ -2,7 +2,11 @@
 #define RD_PROTO_PROTO_H
 
 /*
- * Protocolo de sessão RDesk v1 (sem criptografia; TLS entra no M2).
+ * Protocolo de sessão RDesk v2 (sempre dentro de TLS 1.3, desde o M2).
+ *
+ * Recursos novos entram por CAPACIDADE (bitset do HELLO), não por versão:
+ * o H.264 do M3 só é usado se os dois lados anunciam RD_CAP_VIDEO_H264.
+ * Um viewer M2 continua funcionando com um host M3 (recebe tiles).
  *
  * Toda mensagem = cabeçalho fixo de 8 bytes + payload, tudo little-endian:
  *
@@ -44,7 +48,9 @@ typedef enum rd_msg_type {
     RD_MSG_VIDEO_ACK = 4,
     RD_MSG_MOUSE = 5,
     RD_MSG_KEY = 6,
-    RD_MSG_BYE = 7
+    RD_MSG_BYE = 7,
+    RD_MSG_VIDEO_H264 = 8,      /* host -> viewer: um frame H.264 (M3) */
+    RD_MSG_KEYFRAME_REQ = 9     /* viewer -> host: "mande um keyframe" (M3) */
 } rd_msg_type;
 
 typedef enum rd_role {
@@ -56,6 +62,11 @@ typedef enum rd_role {
 #define RD_CAP_VIDEO_TILES (1ull << 0)
 #define RD_CAP_INPUT_MOUSE (1ull << 1)
 #define RD_CAP_INPUT_KEY   (1ull << 2)
+#define RD_CAP_VIDEO_H264  (1ull << 3)   /* M3: o viewer sabe decodificar H.264 */
+
+/* VIDEO_H264: payload = u32 frame_id | u8 flags | bitstream Annex B (resto). */
+#define RD_H264_FLAG_KEY   0x01u
+enum { RD_PROTO_H264_PREFIX = RD_PROTO_HEADER_SIZE + 4 + 1 };
 
 typedef enum rd_tile_encoding {
     RD_TILE_RAW = 0,
@@ -123,6 +134,17 @@ rd_err rd_proto_write_mouse(const rd_msg_mouse *m, uint8_t *buf, size_t cap, siz
 rd_err rd_proto_write_key(const rd_msg_key *m, uint8_t *buf, size_t cap, size_t *out_len);
 rd_err rd_proto_write_ack(uint32_t frame_id, uint8_t *buf, size_t cap, size_t *out_len);
 rd_err rd_proto_write_bye(uint8_t *buf, size_t cap, size_t *out_len);
+rd_err rd_proto_write_keyframe_req(uint8_t *buf, size_t cap, size_t *out_len);
+
+/*
+ * VIDEO_H264 sem cópia extra: o encoder escreve o bitstream direto em
+ * buf + RD_PROTO_H264_PREFIX; depois esta função preenche o prefixo
+ * (cabeçalho + frame_id + flags). Mensagem final = RD_PROTO_H264_PREFIX + data_len.
+ */
+rd_err rd_proto_h264_prefix(uint8_t *buf, size_t cap, uint32_t frame_id, bool key, size_t data_len);
+/* Decodifica o payload: *data aponta para dentro de p (sem cópia). */
+rd_err rd_proto_read_h264(const uint8_t *p, size_t len, uint32_t *frame_id, bool *key,
+                          const uint8_t **data, size_t *data_len);
 
 /* --- Decoders de payload (sem o cabeçalho) ----------------------------- */
 rd_err rd_proto_read_hello(const uint8_t *p, size_t len, rd_msg_hello *out);

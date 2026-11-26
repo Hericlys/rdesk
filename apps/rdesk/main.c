@@ -1,5 +1,5 @@
 /*
- * rdesk.exe: interface Win32 do RDesk (M2).
+ * rdesk.exe: interface Win32 do RDesk (M3).
  *
  * Esta é a camada mais externa: só sabe desenhar janelas e repassar eventos.
  * Toda a lógica de rede, vídeo e criptografia está em rd_session/rd_crypto.
@@ -10,6 +10,7 @@
  * SEM janela dona, abertos na própria thread de rede (bloqueiam só ela).
  */
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +33,7 @@
 
 #define WM_APP_HOST_EVENT   (WM_APP + 1)
 #define WM_APP_VIEWER_EVENT (WM_APP + 2)
+#define WM_APP_VERIFY       (WM_APP + 3)   /* rede -> UI: confirmar o ID (lParam = verify_req*) */
 
 enum { ID_EDIT_IP = 101, ID_BTN_CONNECT, ID_BTN_END };
 
@@ -127,17 +129,32 @@ static void on_host_event(void *user, rd_host_event ev, const char *peer, const 
 /* Janela do viewer                                                         */
 /* ------------------------------------------------------------------------ */
 
+/* Etapa da conexão, mostrada no centro da janela enquanto não há imagem.
+ * Antes, a janela dizia "aguardando o outro aceitar" mesmo quando o que faltava
+ * era VOCÊ confirmar o ID: quem via isso esperava o outro lado, que nunca era
+ * perguntado (bug relatado no teste entre dois PCs). */
+typedef enum viewer_phase {
+    PHASE_CONNECTING,       /* TCP + TLS */
+    PHASE_CONFIRM_ID,       /* esperando o usuário DESTE PC confirmar o ID */
+    PHASE_AWAITING_PEER     /* pedido enviado: esperando o "sim" no outro PC */
+} viewer_phase;
+
 typedef struct viewer_win {
+    HWND hwnd;           /* escrito antes do rd_viewer_start; só leitura depois */
     rd_viewer *v;
     wchar_t target[128];
     RECT dst;            /* onde a imagem foi desenhada (para mapear o mouse) */
     uint32_t src_w, src_h;
+    bool codec_shown;
+    viewer_phase phase;  /* só a thread da UI */
+    atomic_bool closing; /* a janela está fechando: a rede para de esperar a UI */
 } viewer_win;
 
 static void on_viewer_event(void *user, rd_viewer_event ev, rd_err err)
 {
     /* Thread de rede -> UI: só um PostMessage, nada de tocar na janela aqui. */
-    PostMessageW((HWND)user, WM_APP_VIEWER_EVENT, (WPARAM)ev, (LPARAM)err);
+    const viewer_win *vw = user;
+    PostMessageW(vw->hwnd, WM_APP_VIEWER_EVENT, (WPARAM)ev, (LPARAM)err);
 }
 
 /* --- Hosts confiáveis (TOFU) ------------------------------------------------
@@ -185,30 +202,51 @@ static void trust_remember(const char *host, const uint8_t fp[RD_FP_SIZE])
     ReleaseSRWLockExclusive(&g_trust_lock);
 }
 
-/* Roda na THREAD DE REDE do viewer, logo após o handshake TLS. */
-static bool on_viewer_verify(void *user, const char *host, const uint8_t fp[RD_FP_SIZE])
-{
-    (void)user;
-    rd_trust_state st = trust_check(host, fp);
-    if (st == RD_TRUST_KNOWN) {
-        return true;   /* já confirmado antes: conecta direto */
-    }
+/*
+ * Confirmação do ID: a pergunta é feita pela THREAD DA UI, num diálogo
+ * modal PRESO à janela do viewer (centralizado nela, impossível de ficar
+ * escondido atrás dela). A thread de rede só posta o pedido e espera a resposta.
+ *
+ * Posse do pedido: contada por referência (2 = rede + UI). Qualquer um dos
+ * dois pode terminar primeiro: a janela pode ser fechada com o diálogo aberto
+ * (a rede desiste) ou a rede pode desistir antes de a UI ler a mensagem.
+ * Quem soltar a última referência libera.
+ */
+typedef struct verify_req {
+    atomic_int refs;
+    HANDLE done;               /* evento manual: a UI respondeu */
+    atomic_bool answer;
+    rd_trust_state state;
+    wchar_t host[256];
+    wchar_t id[RD_ID_STR_SIZE];
+} verify_req;
 
-    char id8[RD_ID_STR_SIZE];
-    rd_fp_to_id(fp, id8);
-    wchar_t wid[RD_ID_STR_SIZE], whost[256];
-    utf8_to_wide(id8, wid, RD_ID_STR_SIZE);
-    utf8_to_wide(host, whost, 256);
+static void verify_req_release(verify_req *r)
+{
+    if (atomic_fetch_sub(&r->refs, 1) == 1) {
+        CloseHandle(r->done);
+        free(r);
+    }
+}
+
+/* Thread da UI: mostra o diálogo e devolve a resposta à thread de rede. */
+static void viewer_ask_identity(HWND hwnd, viewer_win *vw, verify_req *r)
+{
+    vw->phase = PHASE_CONFIRM_ID;
+    InvalidateRect(hwnd, NULL, FALSE);
+    /* Depois do MessageBox, NÃO tocar em vw: se a janela foi fechada durante o
+     * diálogo, vw já foi liberado (WM_DESTROY roda dentro do loop modal). */
     wchar_t msg[900];
     UINT icon;
-    if (st == RD_TRUST_NEW) {
+    if (r->state == RD_TRUST_NEW) {
         icon = MB_ICONQUESTION;
         swprintf(msg, sizeof msg / sizeof msg[0],
                  L"Primeira conexão com %ls.\n\n"
                  L"ID apresentado:   %ls\n\n"
                  L"Confira se é EXATAMENTE o ID mostrado na janela do RDesk no outro "
                  L"computador. Isso garante que ninguém na rede está se passando por ele.\n\n"
-                 L"O ID confere?", whost, wid);
+                 L"O ID confere? (o pedido de acesso só aparece lá depois do seu \"Sim\")",
+                 r->host, r->id);
     } else {
         icon = MB_ICONERROR;
         swprintf(msg, sizeof msg / sizeof msg[0],
@@ -217,15 +255,55 @@ static bool on_viewer_verify(void *user, const char *host, const uint8_t fp[RD_F
                  L"Isso acontece se o RDesk foi reinstalado ou se o IP agora pertence a "
                  L"outro computador. Mas também pode ser alguém tentando se passar por ele.\n\n"
                  L"Só continue se você conferiu este ID na tela do outro computador.\n\n"
-                 L"Confiar na nova identidade?", whost, wid);
+                 L"Confiar na nova identidade?", r->host, r->id);
     }
-    int r = MessageBoxW(NULL, msg, L"RDesk — confirmar identidade",
-                        MB_YESNO | icon | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND);
-    if (r != IDYES) {
+    SetForegroundWindow(hwnd);
+    int res = MessageBoxW(hwnd, msg, L"RDesk — confirmar identidade",
+                          MB_YESNO | icon | MB_DEFBUTTON2 | MB_SETFOREGROUND);
+    atomic_store(&r->answer, res == IDYES);
+    SetEvent(r->done);
+    verify_req_release(r);   /* a referência da UI */
+}
+
+/* Roda na THREAD DE REDE do viewer, logo após o handshake TLS. */
+static bool on_viewer_verify(void *user, const char *host, const uint8_t fp[RD_FP_SIZE])
+{
+    viewer_win *vw = user;
+    rd_trust_state st = trust_check(host, fp);
+    if (st == RD_TRUST_KNOWN) {
+        return true;   /* já confirmado antes: conecta direto */
+    }
+
+    verify_req *r = calloc(1, sizeof *r);
+    if (r == NULL || (r->done = CreateEventW(NULL, TRUE, FALSE, NULL)) == NULL) {
+        free(r);
         return false;
     }
-    trust_remember(host, fp);
-    return true;
+    atomic_init(&r->refs, 2);
+    atomic_init(&r->answer, false);
+    r->state = st;
+    char id8[RD_ID_STR_SIZE];
+    rd_fp_to_id(fp, id8);
+    utf8_to_wide(id8, r->id, RD_ID_STR_SIZE);
+    utf8_to_wide(host, r->host, 256);
+
+    if (!PostMessageW(vw->hwnd, WM_APP_VERIFY, 0, (LPARAM)r)) {
+        verify_req_release(r);   /* a UI nunca vai receber: soltamos a parte dela também */
+        verify_req_release(r);
+        return false;
+    }
+    /* Espera a resposta em fatias, para desistir se a janela fechar. */
+    while (WaitForSingleObject(r->done, 100) == WAIT_TIMEOUT) {
+        if (atomic_load(&vw->closing)) {
+            break;
+        }
+    }
+    bool yes = atomic_load(&r->answer);
+    verify_req_release(r);   /* a referência da rede */
+    if (yes) {
+        trust_remember(host, fp);
+    }
+    return yes;
 }
 
 static const wchar_t *viewer_error_text(rd_err err)
@@ -238,9 +316,24 @@ static const wchar_t *viewer_error_text(rd_err err)
                L"Confira se os dois computadores estão com a mesma versão do RDesk.";
     case RD_ERR_DENIED: return L"O outro computador recusou a conexão.";
     case RD_ERR_CLOSED: return L"A sessão foi encerrada pelo outro computador.";
+    case RD_ERR_UNREACHABLE:
+        return L"O outro computador NÃO RESPONDEU (nenhum sinal chegou de volta).\n\n"
+               L"Quase sempre é o Firewall do Windows DELE bloqueando o RDesk. "
+               L"Também pode ser IP errado ou PC em outra rede.\n\n"
+               L"No outro computador:\n"
+               L"• use o IP que começa com 192.168 ou 10. mostrado na janela do RDesk;\n"
+               L"• em Firewall do Windows > \"Permitir um aplicativo\", libere o rdesk.exe "
+               L"(marque Particular E Público; em rede de empresa, Domínio também).\n"
+               L"Se lá apareceu o aviso do Firewall e alguém clicou em Cancelar, o Windows "
+               L"passou a BLOQUEAR o RDesk: remova esse bloqueio na mesma tela.";
+    case RD_ERR_NOT_FOUND:
+        return L"O outro computador respondeu, mas RECUSOU a conexão: nada está recebendo "
+               L"conexões na porta 47070 dele.\n\n"
+               L"Confira se o RDesk está aberto lá e se a janela dele diz "
+               L"\"Aguardando conexões\" (e não \"porta já está em uso\").";
     case RD_ERR_TIMEOUT:
-        return L"Tempo esgotado.\n\nVerifique o IP, se o RDesk está aberto no outro PC "
-               L"e se ele foi liberado no Firewall do Windows.";
+        return L"Tempo esgotado esperando o outro computador.\n\n"
+               L"Ninguém respondeu ao pedido de acesso a tempo?";
     case RD_ERR_INVALID_ARG: return L"Endereço inválido.";
     case RD_ERR_PROTOCOL: return L"O outro lado enviou dados inválidos (versões diferentes?).";
     default:
@@ -292,8 +385,20 @@ static void viewer_paint(HWND hwnd, viewer_win *vw)
         SetTextColor(hdc, RGB(230, 230, 230));
         SetBkMode(hdc, TRANSPARENT);
         SelectObject(hdc, g_app.font);
-        DrawTextW(hdc, L"Conectando…\nAguardando o outro computador aceitar o pedido.", -1, &cr,
-                  DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+        static const wchar_t *const TEXT[] = {
+            [PHASE_CONNECTING] = L"Conectando…",
+            [PHASE_CONFIRM_ID] = L"Confira o ID do outro computador na janela de confirmação\n"
+                                 L"(o pedido de acesso só aparece lá depois do seu \"Sim\").",
+            [PHASE_AWAITING_PEER] = L"Pedido enviado.\n\nAguardando a pessoa no outro computador "
+                                    L"clicar em \"Sim\" no RDesk dela.",
+        };
+        /* DrawText não centraliza na vertical com várias linhas: mede e desloca. */
+        RECT tr = cr;
+        DrawTextW(hdc, TEXT[vw->phase], -1, &tr, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+        int text_h = tr.bottom - tr.top;
+        tr = cr;
+        tr.top = (cr.bottom - text_h) / 2;
+        DrawTextW(hdc, TEXT[vw->phase], -1, &tr, DT_CENTER | DT_WORDBREAK);
     }
     EndPaint(hwnd, &ps);
 }
@@ -351,14 +456,28 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
         break;
     }
+    case WM_APP_VERIFY:
+        viewer_ask_identity(hwnd, vw, (verify_req *)lp);   /* NÃO usar vw depois daqui */
+        return 0;
     case WM_APP_VIEWER_EVENT: {
         rd_viewer_event ev = (rd_viewer_event)wp;
         rd_err err = (rd_err)lp;
-        if (ev == RD_VIEWER_CONNECTED) {
+        if (ev == RD_VIEWER_AWAITING_CONSENT) {
+            vw->phase = PHASE_AWAITING_PEER;
+            InvalidateRect(hwnd, NULL, FALSE);
+        } else if (ev == RD_VIEWER_CONNECTED) {
             wchar_t title[200];
             swprintf(title, sizeof title / sizeof title[0], L"RDesk — controlando %ls", vw->target);
             SetWindowTextW(hwnd, title);
         } else if (ev == RD_VIEWER_RESIZED || ev == RD_VIEWER_FRAME) {
+            if (ev == RD_VIEWER_FRAME && !vw->codec_shown && vw->v != NULL) {
+                /* Mostra o codec negociado no título (útil para diagnosticar). */
+                vw->codec_shown = true;
+                wchar_t title[220];
+                swprintf(title, sizeof title / sizeof title[0], L"RDesk — controlando %ls  ·  %ls",
+                         vw->target, rd_viewer_is_h264(vw->v) ? L"H.264" : L"tiles");
+                SetWindowTextW(hwnd, title);
+            }
             InvalidateRect(hwnd, NULL, FALSE);
         } else if (ev == RD_VIEWER_CLOSED) {
             if (err != RD_OK) {
@@ -425,6 +544,13 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_DESTROY:
         if (vw != NULL) {
+            atomic_store(&vw->closing, true);   /* a rede para de esperar o diálogo */
+            /* Pedido de confirmação ainda na fila (nunca será mostrado): solta a
+             * referência da UI, senão vaza. */
+            MSG pending;
+            while (PeekMessageW(&pending, hwnd, WM_APP_VERIFY, WM_APP_VERIFY, PM_REMOVE)) {
+                verify_req_release((verify_req *)pending.lParam);
+            }
             rd_viewer_stop(&vw->v);   /* espera a thread de rede: sem callbacks depois disto */
             free(vw);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -448,6 +574,8 @@ static void viewer_open(const wchar_t *target)
         return;
     }
     wcsncpy(vw->target, target, sizeof vw->target / sizeof vw->target[0] - 1);
+    vw->phase = PHASE_CONNECTING;
+    atomic_init(&vw->closing, false);
 
     wchar_t title[200];
     swprintf(title, sizeof title / sizeof title[0], L"RDesk — conectando a %ls…", target);
@@ -459,8 +587,10 @@ static void viewer_open(const wchar_t *target)
         free(vw);
         return;
     }
-    /* A partir daqui a janela é dona de `vw` (libera no WM_DESTROY). */
-    rd_viewer_callbacks cb = { .event = on_viewer_event, .verify = on_viewer_verify, .user = hwnd };
+    /* A partir daqui a janela é dona de `vw` (libera no WM_DESTROY, depois do
+     * join da thread de rede: os callbacks podem usar vw com segurança). */
+    vw->hwnd = hwnd;
+    rd_viewer_callbacks cb = { .event = on_viewer_event, .verify = on_viewer_verify, .user = vw };
     rd_err err = rd_viewer_start(host8, RD_DEFAULT_PORT, g_app.identity, &cb, &vw->v);
     if (err != RD_OK) {
         MessageBoxW(hwnd, viewer_error_text(err), L"RDesk", MB_OK | MB_ICONWARNING);

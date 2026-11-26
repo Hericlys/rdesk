@@ -128,7 +128,42 @@ static void test_frame_rejects_hostile_tiles(rd_test_ctx *ctx)
     RD_CHECK(ctx, rd_proto_frame_read_tile(&rd, 128, 128, &t) == RD_ERR_PROTOCOL);
 }
 
+static void test_h264_message(rd_test_ctx *ctx)
+{
+    uint8_t buf[64];
+    static const uint8_t bits[] = { 0, 0, 0, 1, 0x67, 0x42, 0xAA };
+    memcpy(buf + RD_PROTO_H264_PREFIX, bits, sizeof bits);   /* o encoder escreve aqui */
+    RD_REQUIRE(ctx, rd_proto_h264_prefix(buf, sizeof buf, 77, true, sizeof bits) == RD_OK);
+
+    rd_msg_header h;
+    RD_REQUIRE(ctx, rd_proto_header_decode(buf, &h) == RD_OK);
+    RD_CHECK(ctx, h.type == RD_MSG_VIDEO_H264 && h.length == 5 + sizeof bits);
+
+    uint32_t id = 0;
+    bool key = false;
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    RD_CHECK(ctx, rd_proto_read_h264(buf + RD_PROTO_HEADER_SIZE, h.length, &id, &key, &data, &len) == RD_OK);
+    RD_CHECK(ctx, id == 77 && key && len == sizeof bits && memcmp(data, bits, len) == 0);
+
+    /* Hostis: sem bitstream, flags desconhecidas, prefixo cortado. */
+    uint8_t p[6] = { 1, 0, 0, 0, 0x00, 0xAB };
+    RD_CHECK(ctx, rd_proto_read_h264(p, 5, &id, &key, &data, &len) == RD_ERR_PROTOCOL);
+    p[4] = 0x80;
+    RD_CHECK(ctx, rd_proto_read_h264(p, 6, &id, &key, &data, &len) == RD_ERR_PROTOCOL);
+    RD_CHECK(ctx, rd_proto_read_h264(p, 3, &id, &key, &data, &len) == RD_ERR_PROTOCOL);
+    /* Escrita: sem dados ou sem espaço é erro. */
+    RD_CHECK(ctx, rd_proto_h264_prefix(buf, sizeof buf, 1, false, 0) == RD_ERR_INVALID_ARG);
+    RD_CHECK(ctx, rd_proto_h264_prefix(buf, 20, 1, false, 10) == RD_ERR_INVALID_ARG);
+
+    size_t n = 0;
+    RD_REQUIRE(ctx, rd_proto_write_keyframe_req(buf, sizeof buf, &n) == RD_OK);
+    RD_REQUIRE(ctx, rd_proto_header_decode(buf, &h) == RD_OK);
+    RD_CHECK(ctx, n == RD_PROTO_HEADER_SIZE && h.type == RD_MSG_KEYFRAME_REQ && h.length == 0);
+}
+
 static const rd_test_case CASES[] = {
+    { "h264_message",                  test_h264_message },
     { "header_roundtrip_and_limits",   test_header_roundtrip_and_limits },
     { "hello_roundtrip_and_bad_magic", test_hello_roundtrip_and_bad_magic },
     { "input_messages",                test_input_messages },
