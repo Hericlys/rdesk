@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(rdesk
-    VERSION 0.4.0
+    VERSION 0.5.0
     DESCRIPTION "RDesk - remote desktop in C17"
     LANGUAGES C)
 
@@ -105,12 +105,12 @@ if(WIN32)
     rd_target_defaults(rd_session)
 
     # --- Camada 4: aplicativo Win32 ---------------------------------------
-    add_executable(rdesk WIN32 apps/rdesk/main.c apps/rdesk/rdesk.rc)
+    add_executable(rdesk WIN32 apps/rdesk/main.c apps/rdesk/tray.c apps/rdesk/rdesk.rc)
     target_include_directories(rdesk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apps/rdesk")
     # UNICODE: as macros do Windows (IDC_ARROW, CreateWindow...) resolvem para
     # as versÃµes wide (UTF-16), que suportam acentos sem depender da code page.
     target_compile_definitions(rdesk PRIVATE UNICODE _UNICODE)
-    target_link_libraries(rdesk PRIVATE rd_session)
+    target_link_libraries(rdesk PRIVATE rd_session shell32 advapi32)   # bandeja, registro (Run)
     rd_target_defaults(rdesk)
     if(NOT RD_SANITIZE)
         # Linkagem estÃ¡tica: o rdesk.exe roda em outro PC sem DLLs extras

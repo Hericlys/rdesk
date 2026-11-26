@@ -19,9 +19,11 @@
 #include <wchar.h>
 #include <windows.h>
 #include <commctrl.h>   /* EM_SETCUEBANNER (texto de exemplo no campo de IP) */
+#include <shellapi.h>   /* bandeja (NIN_*) e CommandLineToArgvW; fora do WIN32_LEAN_AND_MEAN */
 #include <windowsx.h>
 
 #include "resource.h"
+#include "tray.h"
 #include "rd/base/err.h"
 #include "rd/crypto/crypto.h"
 #include "rd/crypto/identity.h"
@@ -36,11 +38,20 @@
 #define WM_APP_HOST_EVENT   (WM_APP + 1)
 #define WM_APP_VIEWER_EVENT (WM_APP + 2)
 #define WM_APP_VERIFY       (WM_APP + 3)   /* rede -> UI: confirmar o ID (lParam = verify_req*) */
+#define WM_APP_TRAY         (WM_APP + 4)   /* eventos do ícone da bandeja */
+#define WM_APP_SHOW         (WM_APP + 5)   /* 2ª instância pediu: "mostre a janela" */
 
 enum {
     ID_EDIT_IP = 101, ID_BTN_CONNECT, ID_BTN_END, ID_EDIT_CONN_PW, ID_CHK_UNATTENDED, ID_BTN_SETPW,
+    ID_CHK_AUTOSTART, ID_TRAY_OPEN, ID_TRAY_END, ID_TRAY_EXIT,
     ID_MON_FIRST = 1000   /* menu "Telas" do viewer: ID_MON_FIRST + índice */
 };
+
+/* Valor em HKCU\...\Run: o Windows abre o RDesk (já na bandeja) ao entrar. */
+static const wchar_t AUTOSTART_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t AUTOSTART_VALUE[] = L"RDesk";
+/* Mutex nomeado por sessão do Windows ("Local\"): garante uma instância por usuário logado. */
+static const wchar_t SINGLE_INSTANCE_MUTEX[] = L"Local\\RDesk.SingleInstance";
 
 static const wchar_t MAIN_CLASS[] = L"RDeskMain";
 static const wchar_t VIEWER_CLASS[] = L"RDeskViewer";
@@ -52,10 +63,13 @@ typedef struct app_state {
     HINSTANCE inst;
     HWND main;                       /* só leitura depois do WM_CREATE */
     HWND lbl_id, lbl_ips, lbl_status, btn_end, edit_ip, edit_pw, btn_connect, lbl_footer;
-    HWND chk_ua, btn_setpw, lbl_ua;
+    HWND chk_ua, btn_setpw, lbl_ua, chk_autostart;
     HFONT font, font_id;
     rd_host *host;
     bool session_active;
+    bool tray_hint_shown;            /* avisou uma vez que fechar = ir para a bandeja */
+    bool exiting;                    /* "Sair" do menu: aí sim fecha de verdade */
+    UINT msg_taskbar_created;        /* Explorer reiniciou: recolocar o ícone */
     rd_identity *identity;           /* só leitura depois do WinMain */
     char my_id[RD_ID_STR_SIZE];      /* só leitura depois do WinMain */
     char known_hosts_path[RD_PATH_MAX];   /* idem */
@@ -762,9 +776,115 @@ static void main_create_controls(HWND hwnd)
                                  128, 279, 248, 26, ID_EDIT_CONN_PW);
     SendMessageW(g_app.edit_pw, EM_SETCUEBANNER, TRUE, (LPARAM)L"vazio = pedir para aceitarem");
 
+    g_app.chk_autostart = make_control(hwnd, L"BUTTON",
+        L"Iniciar com o Windows (minimizado na bandeja, perto do relógio)",
+        WS_TABSTOP | BS_AUTOCHECKBOX, 16, 316, 500, 24, ID_CHK_AUTOSTART);
+
     g_app.lbl_footer = make_control(hwnd, L"STATIC",
-        L"Conexão criptografada (TLS 1.3). Na 1ª conexão, confira o ID do outro PC.",
-        0, 16, 318, 500, 20, 0);
+        L"Fechar a janela deixa o RDesk na bandeja. Conexão criptografada (TLS 1.3).",
+        0, 16, 348, 500, 20, 0);
+}
+
+/* --- Iniciar com o Windows ----------------------------------------------------
+ * Entrada no HKCU\...\Run (só deste usuário, sem precisar de administrador),
+ * com "--tray" para abrir direto na bandeja. Desligado por padrão. */
+
+static bool autostart_command(wchar_t *out, size_t cap)
+{
+    wchar_t exe[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        return false;
+    }
+    /* Aspas: o caminho pode ter espaços ("C:\Program Files\..."). */
+    return swprintf(out, cap, L"\"%ls\" --tray", exe) > 0;
+}
+
+static bool autostart_enabled(void)
+{
+    wchar_t current[MAX_PATH + 16], expected[MAX_PATH + 16];
+    DWORD size = sizeof current;
+    if (!autostart_command(expected, sizeof expected / sizeof expected[0]) ||
+        RegGetValueW(HKEY_CURRENT_USER, AUTOSTART_KEY, AUTOSTART_VALUE, RRF_RT_REG_SZ, NULL,
+                     current, &size) != ERROR_SUCCESS) {
+        return false;
+    }
+    /* Só conta como ligado se aponta para ESTE exe (a pasta pode ter mudado). */
+    return _wcsicmp(current, expected) == 0;
+}
+
+static bool autostart_set(bool on)
+{
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_KEY, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    LSTATUS st;
+    if (on) {
+        wchar_t cmd[MAX_PATH + 16];
+        st = autostart_command(cmd, sizeof cmd / sizeof cmd[0])
+                 ? RegSetValueExW(key, AUTOSTART_VALUE, 0, REG_SZ, (const BYTE *)cmd,
+                                  (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)))
+                 : ERROR_INVALID_DATA;
+    } else {
+        st = RegDeleteValueW(key, AUTOSTART_VALUE);
+        if (st == ERROR_FILE_NOT_FOUND) {
+            st = ERROR_SUCCESS;
+        }
+    }
+    RegCloseKey(key);
+    return st == ERROR_SUCCESS;
+}
+
+/* --- Janela principal <-> bandeja -------------------------------------------- */
+
+static void main_show(bool activate)
+{
+    ShowWindow(g_app.main, activate ? SW_RESTORE : SW_SHOWNOACTIVATE);
+    if (activate) {
+        SetForegroundWindow(g_app.main);
+    }
+}
+
+/* Esconde na bandeja (fechar/minimizar). Avisa na primeira vez, senão a
+ * pessoa acha que o programa fechou e não entende por que o PC aceita conexões. */
+static void main_hide_to_tray(void)
+{
+    ShowWindow(g_app.main, SW_HIDE);
+    if (!g_app.tray_hint_shown) {
+        g_app.tray_hint_shown = true;
+        tray_notify(L"O RDesk continua rodando",
+                    L"Ele fica aqui na bandeja e continua recebendo conexões. "
+                    L"Para fechar de vez: botão direito no ícone > Sair.", false);
+    }
+}
+
+static void main_tray_menu(int x, int y)
+{
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | MF_DEFAULT, ID_TRAY_OPEN, L"Abrir o RDesk");
+    AppendMenuW(menu, MF_STRING | (g_app.session_active ? 0u : MF_GRAYED), ID_TRAY_END,
+                L"Encerrar sessão");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Sair");
+    /* Truque documentado: sem o SetForegroundWindow o menu não fecha ao
+     * clicar fora; o WM_NULL depois evita que ele reabra sozinho. */
+    SetForegroundWindow(g_app.main);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, 0, g_app.main, NULL);
+    PostMessageW(g_app.main, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
+static void main_exit(void)
+{
+    if (g_app.session_active &&
+        MessageBoxW(g_app.main, L"Há uma sessão ativa: alguém está controlando este PC.\n\n"
+                    L"Sair encerra a sessão e o RDesk para de receber conexões. Sair mesmo assim?",
+                    L"RDesk", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+    g_app.exiting = true;
+    DestroyWindow(g_app.main);
 }
 
 /* Reflete a configuração do acesso não supervisionado nos controles. */
@@ -914,8 +1034,18 @@ static void main_on_host_event(host_note *n)
         main_set_status(text);
         EnableWindow(g_app.btn_end, TRUE);
         SetWindowTextW(g_app.main, L"RDesk — EM SESSÃO (sendo controlado)");
-        ShowWindow(g_app.main, SW_RESTORE);
+        /* Indicador visível (regra do projeto): mesmo escondido na bandeja, a
+         * janela VOLTA a aparecer (sem roubar o foco de quem está digitando),
+         * o ícone fica vermelho e o Windows mostra uma notificação. */
+        main_show(false);
         FlashWindow(g_app.main, TRUE);
+        tray_set_session(true, L"RDesk — ESTE PC ESTÁ SENDO CONTROLADO");
+        {
+            wchar_t note[160];
+            swprintf(note, sizeof note / sizeof note[0], L"%ls (ID %ls)%ls", n->peer, n->peer_id,
+                     n->ev == RD_HOST_SESSION_STARTED_UNATTENDED ? L" entrou com a senha." : L"");
+            tray_notify(L"Este PC está sendo controlado", note, true);
+        }
         break;
     case RD_HOST_SESSION_ENDED: {
         g_app.session_active = false;
@@ -926,6 +1056,8 @@ static void main_on_host_event(host_note *n)
         main_set_status(text);
         EnableWindow(g_app.btn_end, FALSE);
         SetWindowTextW(g_app.main, L"RDesk");
+        tray_set_session(false, L"RDesk — aguardando conexões");
+        tray_notify(L"Sessão encerrada", L"Ninguém está mais controlando este PC.", false);
         break;
     }
     case RD_HOST_REJECTED:
@@ -941,6 +1073,7 @@ static void main_on_host_event(host_note *n)
                      : L"%ls tentou entrar com senha ERRADA.\nAguardando conexões.", n->peer);
         main_set_status(text);
         FlashWindow(g_app.main, TRUE);
+        tray_notify(L"Tentativa de acesso com senha errada", text, true);
         break;
     default:
         break;
@@ -963,8 +1096,64 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
         g_app.main = hwnd;
         main_create_controls(hwnd);
+        if (tray_init(hwnd, WM_APP_TRAY)) {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)tray_app_icon(true));
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)tray_app_icon(false));
+        }
+        Button_SetCheck(g_app.chk_autostart, autostart_enabled() ? BST_CHECKED : BST_UNCHECKED);
+        return 0;
+    case WM_CLOSE:
+        if (!g_app.exiting) {
+            main_hide_to_tray();   /* o "X" esconde; sair de verdade é pelo menu da bandeja */
+            return 0;
+        }
+        break;
+    case WM_SIZE:
+        if (wp == SIZE_MINIMIZED) {
+            main_hide_to_tray();   /* minimizar também vai para a bandeja (não ocupa a barra) */
+        }
+        return 0;
+    case WM_APP_SHOW:
+        main_show(true);
+        return 0;
+    case WM_APP_TRAY:
+        switch (LOWORD(lp)) {
+        case NIN_SELECT:       /* clique esquerdo (versão 4) */
+        case NIN_KEYSELECT:    /* Enter/espaço no ícone pelo teclado */
+        case WM_LBUTTONDBLCLK:
+            main_show(true);
+            break;
+        case WM_CONTEXTMENU:   /* botão direito: wParam traz a posição */
+            main_tray_menu(GET_X_LPARAM(wp), GET_Y_LPARAM(wp));
+            break;
+        default:
+            break;
+        }
         return 0;
     case WM_COMMAND:
+        if (LOWORD(wp) == ID_TRAY_OPEN) {
+            main_show(true);
+            return 0;
+        }
+        if (LOWORD(wp) == ID_TRAY_END) {
+            if (g_app.host != NULL) {
+                rd_host_end_session(g_app.host);
+            }
+            return 0;
+        }
+        if (LOWORD(wp) == ID_TRAY_EXIT) {
+            main_exit();
+            return 0;
+        }
+        if (LOWORD(wp) == ID_CHK_AUTOSTART && HIWORD(wp) == BN_CLICKED) {
+            bool want = Button_GetCheck(g_app.chk_autostart) == BST_CHECKED;
+            if (!autostart_set(want)) {
+                MessageBoxW(hwnd, L"Não foi possível alterar a inicialização com o Windows.",
+                            L"RDesk", MB_OK | MB_ICONERROR);
+            }
+            Button_SetCheck(g_app.chk_autostart, autostart_enabled() ? BST_CHECKED : BST_UNCHECKED);
+            return 0;
+        }
         if (LOWORD(wp) == ID_BTN_CONNECT || LOWORD(wp) == IDOK) {   /* IDOK = Enter */
             wchar_t ip[128], pw[64];
             GetWindowTextW(g_app.edit_ip, ip, 128);
@@ -1007,6 +1196,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         rd_host_stop(&g_app.host);   /* para o host antes de a janela sumir */
         EnumThreadWindows(GetCurrentThreadId(), close_viewer_cb, 0);
+        tray_destroy();
         DeleteObject(g_app.font);
         g_app.font = NULL;
         DeleteObject(g_app.font_id);
@@ -1014,6 +1204,11 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         PostQuitMessage(0);
         return 0;
     default:
+        /* Explorer reiniciou (travou, atualização...): o ícone sumiu, recoloca. */
+        if (msg == g_app.msg_taskbar_created && msg != 0) {
+            tray_readd();
+            return 0;
+        }
         break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1081,11 +1276,46 @@ static bool app_load_identity(void)
     return true;
 }
 
+/* Procura um argumento de linha de comando exato (ex.: "--tray"). */
+static bool has_arg(const wchar_t *name)
+{
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool found = false;
+    for (int i = 1; argv != NULL && i < argc && !found; i++) {
+        found = _wcsicmp(argv[i], name) == 0;
+    }
+    LocalFree(argv);
+    return found;
+}
+
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 {
     (void)prev;
     (void)cmdline;
     g_app.inst = inst;
+    const bool start_in_tray = has_arg(L"--tray");   /* usado pela inicialização com o Windows */
+
+    /*
+     * Uma instância por usuário: abrir o RDesk de novo (ou o Windows abrir no
+     * login) só traz a janela que já está rodando na bandeja, em vez de criar
+     * uma segunda que daria "porta em uso". "--multi" desliga isso (teste num
+     * PC só, com duas janelas). O mutex vive até o processo terminar.
+     */
+    HANDLE single = NULL;
+    if (!has_arg(L"--multi")) {
+        single = CreateMutexW(NULL, FALSE, SINGLE_INSTANCE_MUTEX);
+        if (single != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
+            HWND other = FindWindowW(MAIN_CLASS, NULL);
+            if (other != NULL && !start_in_tray) {
+                AllowSetForegroundWindow(ASFW_ANY);
+                PostMessageW(other, WM_APP_SHOW, 0, 0);
+            }
+            CloseHandle(single);
+            return 0;
+        }
+    }
+    g_app.msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
 
     if (rd_net_init() != RD_OK || rd_crypto_init() != RD_OK || !register_classes(inst)) {
         MessageBoxW(NULL, L"Falha ao inicializar o RDesk.", L"RDesk", MB_OK | MB_ICONERROR);
@@ -1104,7 +1334,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     if (hwnd == NULL) {
         return 1;
     }
-    RECT r = { 0, 0, scale_px(hwnd, 532), scale_px(hwnd, 348) };
+    RECT r = { 0, 0, scale_px(hwnd, 532), scale_px(hwnd, 378) };
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0,
                              GetDpiForWindow(hwnd));
     SetWindowPos(hwnd, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
@@ -1122,8 +1352,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     }
 
     main_update_ua_controls();
-    ShowWindow(hwnd, show);
-    UpdateWindow(hwnd);
+    if (start_in_tray) {
+        g_app.tray_hint_shown = true;   /* abriu sozinho no login: sem balão a cada boot */
+    } else {
+        ShowWindow(hwnd, show);
+        UpdateWindow(hwnd);
+    }
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1139,5 +1373,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     rd_identity_destroy(&g_app.identity);
     rd_crypto_cleanup();
     rd_net_cleanup();
+    if (single != NULL) {
+        CloseHandle(single);
+    }
     return (int)msg.wParam;
 }

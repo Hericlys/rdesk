@@ -1,5 +1,21 @@
-RDesk 0.4 - teste entre dois PCs Windows 10/11 na mesma rede
+RDesk 0.5 - teste entre dois PCs Windows 10/11 na mesma rede
 =====================================================================
+
+Novo na 0.5: BANDEJA
+--------------------
+- O RDesk tem um ícone na bandeja (perto do relógio; pode estar dentro da
+  setinha "^"). Fechar (X) ou minimizar a janela ESCONDE o RDesk ali: ele
+  continua recebendo conexões.
+- Clique no ícone = abre a janela. Botão direito = Abrir / Encerrar sessão
+  / Sair. "Sair" é o único jeito de fechar de verdade.
+- Abrir o RDesk de novo (atalho, duplo clique no exe) só traz de volta a
+  janela que já está rodando.
+- Se alguém conectar com o RDesk escondido: a janela volta a aparecer, o
+  ícone fica VERMELHO e o Windows mostra uma notificação. Senha errada
+  também avisa.
+- Opção "Iniciar com o Windows (minimizado na bandeja)": com ela marcada,
+  o RDesk abre sozinho, escondido, sempre que você entrar no Windows.
+  Combina com o acesso não supervisionado.
 
 Novo na 0.4
 -----------
@@ -106,7 +122,8 @@ Limitações conhecidas desta versão de teste
   PC local, não pelo remoto.
 - Sem som, área de transferência ou envio de arquivos (M5/M6).
 
-Teste rápido num PC só: abra o rdesk.exe duas vezes. A segunda janela
-avisa que a porta está em uso. Conecte nela ao IP 127.0.0.1, confirme o
+Teste rápido num PC só: a partir da 0.5 o RDesk abre uma vez só. Para o
+teste, abra a segunda cópia com --multi (num prompt: rdesk.exe --multi).
+A segunda janela avisa que a porta está em uso. Conecte nela ao IP 127.0.0.1, confirme o
 ID (é o mesmo da janela, porque é o mesmo PC) e aceite o pedido na
 primeira janela.
