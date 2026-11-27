@@ -1,5 +1,33 @@
-RDesk 0.6 - teste entre dois PCs Windows 10/11 na mesma rede
+RDesk 0.7 - teste entre dois PCs Windows 10/11
 =====================================================================
+
+Novo na 0.7: CONECTAR PELO ID (via servidor)
+--------------------------------------------
+Agora existe o rd_server.exe: um "ponto de encontro". Os dois RDesk se
+conectam nele e você conecta digitando o ID do outro PC, sem precisar
+do IP. Nesta versão o servidor roda num PC Windows (para teste local);
+depois ele vai para a máquina virtual.
+
+Teste em casa (servidor no SEU PC):
+1. No seu PC, abra um prompt na pasta do rd_server.exe e rode:
+       rd_server.exe
+   Ele mostra "escutando na porta 47080". Deixe a janela aberta.
+   (O Firewall vai perguntar: libere em "Redes privadas".)
+2. Nos DOIS RDesk: clique na ENGRENAGEM no rodapé da coluna esquerda e
+   digite o endereço do servidor:
+     - no PC onde o servidor roda:  127.0.0.1
+     - no outro PC:                 o IP do PC do servidor (ex.: 192.168.1.68)
+   O rodapé deve mostrar a bolinha verde "Servidor: online".
+3. No PC que vai controlar, digite o ID do outro (pode ser minúsculo e
+   sem hífen) e clique em Conectar. O outro PC mostra o pedido com
+   "(via servidor)". O título da janela de controle mostra "via servidor".
+   Digitar um IP continua conectando direto pela rede local, como antes.
+
+Segurança: a sessão continua cifrada de ponta a ponta (TLS 1.3) por
+dentro do servidor: ele só repassa bytes e não vê a tela nem a senha.
+Conectando pelo ID, o RDesk confere sozinho que o PC que respondeu tem
+mesmo aquele ID (não aparece a pergunta "o ID confere?").
+Sem servidor configurado (padrão), o RDesk não fala com servidor nenhum.
 
 Novo na 0.6: VISUAL NOVO + CONEXÕES RECENTES
 --------------------------------------------
@@ -127,10 +155,13 @@ Onde ficam os dados
                                        Windows: só abre neste usuário/PC)
 %LOCALAPPDATA%\RDesk\known_hosts.txt  IDs já confirmados por você
 %LOCALAPPDATA%\RDesk\recent.txt       conexões recentes (sem senhas)
+%LOCALAPPDATA%\RDesk\server.txt       endereço do servidor (sem arquivo = só rede local)
 
 Limitações conhecidas desta versão de teste
 -------------------------------------------
-- Só a rede local: não funciona pela internet (servidor/relay é o M4).
+- Pela internet só com o servidor (rd_server) rodando num lugar que os dois
+  PCs alcancem. Por enquanto ele roda no Windows; a versão para a máquina
+  virtual Linux vem na próxima etapa.
 - Janelas executadas como administrador (Gerenciador de Tarefas, UAC)
   não recebem mouse/teclado, e a tela do UAC/bloqueio não é transmitida.
   Isso exige o serviço do Windows (M5).

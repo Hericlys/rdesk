@@ -16,6 +16,7 @@
 #include "rd/platform/net.h"
 #include "rd/platform/thread.h"
 #include "rd/session/host.h"
+#include "rd/server/server.h"
 #include "rd/session/viewer.h"
 #include "rd_test.h"
 
@@ -27,6 +28,7 @@ typedef struct host_obs {
     char expect_id[RD_ID_STR_SIZE];   /* ID do viewer que o host deve mostrar */
     atomic_int consents, started, ended, rejected, id_mismatch;
     atomic_int auth_calls, started_unattended, auth_failed;
+    atomic_int relay_online, relay_offline, via_relay_consents;   /* M4 */
 } host_obs;
 
 typedef struct viewer_obs {
@@ -52,8 +54,10 @@ static rd_auth_status auth_cb(void *user, const char *password)
 
 static bool consent_cb(void *user, const char *peer, const char *peer_id)
 {
-    (void)peer;
     host_obs *o = user;
+    if (strstr(peer, "(via servidor)") != NULL) {
+        atomic_fetch_add(&o->via_relay_consents, 1);   /* o usuário vê que veio pela internet */
+    }
     if (strcmp(peer_id, o->expect_id) != 0) {
         atomic_fetch_add(&o->id_mismatch, 1);
     }
@@ -77,6 +81,8 @@ static void host_cb(void *user, rd_host_event ev, const char *peer, const char *
         atomic_fetch_add(&o->started_unattended, 1);
     } else if (ev == RD_HOST_AUTH_FAILED) {
         atomic_fetch_add(&o->auth_failed, 1);
+    } else if (ev == RD_HOST_RELAY_STATUS) {
+        atomic_fetch_add(err == RD_OK ? &o->relay_online : &o->relay_offline, 1);
     }
 }
 
@@ -408,7 +414,169 @@ static void test_port_in_use(rd_test_ctx *ctx)
     rd_identity_destroy(&id);
 }
 
+/* ------------------------------------------------------------------------ */
+/* M4: servidor de encontro + retransmissão, tudo real em 127.0.0.1           */
+/* ------------------------------------------------------------------------ */
+
+enum { RELAY_TEST_PORT = 47124 };
+
+typedef struct relay_env {
+    pair p;
+    rd_identity *srv_id;
+    rd_server *srv;
+    rd_host *host;
+    char host_id[RD_ID_STR_SIZE];
+} relay_env;
+
+/* Servidor no ar + host de plantão nele. */
+static bool relay_env_up(rd_test_ctx *ctx, relay_env *e, host_obs *ho, viewer_obs *vo)
+{
+    if (!RD_CHECK(ctx, pair_init(&e->p, ho, vo)) ||
+        !RD_CHECK(ctx, rd_identity_generate(&e->srv_id) == RD_OK) ||
+        !RD_CHECK(ctx, rd_server_start(RELAY_TEST_PORT, e->srv_id, &e->srv) == RD_OK)) {
+        return false;
+    }
+    uint8_t fp[RD_FP_SIZE];
+    rd_identity_fingerprint(e->p.host_id, fp);
+    rd_fp_to_id(fp, e->host_id);
+    rd_host_callbacks hcb = { .consent = consent_cb, .event = host_cb, .auth = auth_cb, .user = ho };
+    return RD_CHECK(ctx, rd_host_start(TEST_PORT, e->p.host_id, &hcb, &e->host) == RD_OK) &&
+           RD_CHECK(ctx, rd_host_set_relay(e->host, "127.0.0.1", RELAY_TEST_PORT) == RD_OK) &&
+           RD_CHECK(ctx, wait_for(&ho->relay_online, 1, 10000));
+}
+
+static void relay_env_down(relay_env *e)
+{
+    rd_host_stop(&e->host);
+    rd_server_stop(&e->srv);
+    rd_identity_destroy(&e->srv_id);
+    pair_free(&e->p);
+}
+
+/* Caminho completo: o viewer digita o ID (do jeito "relaxado": minúsculo e
+ * sem hífen), o servidor apresenta os dois e retransmite a sessão inteira. */
+static void test_relay_session(rd_test_ctx *ctx)
+{
+    host_obs ho = { .allow = true };
+    viewer_obs vo = { .trust = true };
+    relay_env e = { 0 };
+    rd_viewer *viewer = NULL;
+    if (relay_env_up(ctx, &e, &ho, &vo)) {
+        size_t online = 0, relays = 0;
+        rd_server_stats(e.srv, &online, &relays);
+        RD_CHECK(ctx, online == 1 && relays == 0);
+
+        char typed[32];
+        size_t n = 0;
+        for (const char *c = e.host_id; *c != '\0'; c++) {
+            if (*c != '-') {
+                typed[n++] = (char)(*c >= 'A' && *c <= 'Z' ? *c - 'A' + 'a' : *c);
+            }
+        }
+        typed[n] = '\0';
+        rd_viewer_callbacks vcb = { .event = viewer_cb, .verify = verify_cb, .user = &vo };
+        RD_REQUIRE(ctx, rd_viewer_start_relay("127.0.0.1", RELAY_TEST_PORT, typed, e.p.viewer_id, NULL,
+                                              &vcb, &viewer) == RD_OK);
+        RD_CHECK(ctx, wait_for(&vo.frames, 1, 15000));
+        RD_CHECK(ctx, atomic_load(&vo.connected) == 1);
+        /* ID conferido automaticamente contra a chave: sem diálogo de confirmação. */
+        RD_CHECK(ctx, atomic_load(&vo.verifies) == 0);
+        RD_CHECK(ctx, atomic_load(&ho.consents) == 1 && atomic_load(&ho.id_mismatch) == 0);
+        RD_CHECK(ctx, atomic_load(&ho.via_relay_consents) == 1);
+        rd_server_stats(e.srv, &online, &relays);
+        RD_CHECK(ctx, relays == 1);
+
+        rd_viewer_stop(&viewer);
+        RD_CHECK(ctx, wait_for(&ho.ended, 1, 5000));
+    }
+    rd_viewer_stop(&viewer);
+    relay_env_down(&e);
+}
+
+/* ID que não está no servidor: erro específico, rápido, sem tocar no host. */
+static void test_relay_offline(rd_test_ctx *ctx)
+{
+    host_obs ho = { .allow = true };
+    viewer_obs vo = { .trust = true };
+    relay_env e = { 0 };
+    rd_viewer *viewer = NULL;
+    if (relay_env_up(ctx, &e, &ho, &vo)) {
+        rd_viewer_callbacks vcb = { .event = viewer_cb, .verify = verify_cb, .user = &vo };
+        RD_REQUIRE(ctx, rd_viewer_start_relay("127.0.0.1", RELAY_TEST_PORT, "0000-0000-0000-0000",
+                                              e.p.viewer_id, NULL, &vcb, &viewer) == RD_OK);
+        RD_CHECK(ctx, wait_for(&vo.closed, 1, 10000));
+        RD_CHECK(ctx, atomic_load(&vo.close_err) == RD_ERR_OFFLINE);
+        RD_CHECK(ctx, atomic_load(&ho.consents) == 0);
+    }
+    rd_viewer_stop(&viewer);
+    relay_env_down(&e);
+}
+
+/* Servidor cai e volta: o host avisa que ficou offline e se recadastra sozinho. */
+static void test_relay_reconnect(rd_test_ctx *ctx)
+{
+    host_obs ho = { .allow = true };
+    viewer_obs vo = { .trust = true };
+    relay_env e = { 0 };
+    if (relay_env_up(ctx, &e, &ho, &vo)) {
+        rd_server_stop(&e.srv);
+        RD_CHECK(ctx, wait_for(&ho.relay_offline, 1, 10000));
+        RD_REQUIRE(ctx, rd_server_start(RELAY_TEST_PORT, e.srv_id, &e.srv) == RD_OK);
+        RD_CHECK(ctx, wait_for(&ho.relay_online, 2, 15000));   /* backoff de 2-4 s */
+        size_t online = 0;
+        rd_server_stats(e.srv, &online, NULL);
+        RD_CHECK(ctx, online == 1);
+    }
+    relay_env_down(&e);
+}
+
+/* Desligar o servidor no meio de uma sessão derruba tudo sem travar ninguém. */
+static void test_relay_server_stop_mid_session(rd_test_ctx *ctx)
+{
+    host_obs ho = { .allow = true };
+    viewer_obs vo = { .trust = true };
+    relay_env e = { 0 };
+    rd_viewer *viewer = NULL;
+    if (relay_env_up(ctx, &e, &ho, &vo)) {
+        rd_viewer_callbacks vcb = { .event = viewer_cb, .verify = verify_cb, .user = &vo };
+        RD_REQUIRE(ctx, rd_viewer_start_relay("127.0.0.1", RELAY_TEST_PORT, e.host_id, e.p.viewer_id,
+                                              NULL, &vcb, &viewer) == RD_OK);
+        RD_CHECK(ctx, wait_for(&vo.frames, 1, 15000));
+        uint64_t t0 = rd_time_ms();
+        rd_server_stop(&e.srv);
+        RD_CHECK(ctx, rd_time_ms() - t0 < 3000);   /* stop não espera sessões terminarem sozinhas */
+        RD_CHECK(ctx, wait_for(&vo.closed, 1, 10000));
+        RD_CHECK(ctx, wait_for(&ho.ended, 1, 10000));
+    }
+    rd_viewer_stop(&viewer);
+    relay_env_down(&e);
+}
+
+/* Servidor fora do ar: erro de conexão com o SERVIDOR (não "PC offline"). */
+static void test_relay_server_down(rd_test_ctx *ctx)
+{
+    viewer_obs vo = { .trust = true };
+    rd_identity *id = NULL;
+    rd_viewer *viewer = NULL;
+    RD_REQUIRE(ctx, rd_identity_generate(&id) == RD_OK);
+    rd_viewer_callbacks vcb = { .event = viewer_cb, .verify = verify_cb, .user = &vo };
+    RD_REQUIRE(ctx, rd_viewer_start_relay("127.0.0.1", RELAY_TEST_PORT, "0000-0000-0000-0000", id, NULL,
+                                          &vcb, &viewer) == RD_OK);
+    RD_CHECK(ctx, wait_for(&vo.closed, 1, 10000));
+    RD_CHECK(ctx, atomic_load(&vo.close_err) == RD_ERR_NOT_FOUND);
+    rd_viewer_stop(&viewer);
+    rd_identity_destroy(&id);
+    /* E um ID inválido nem chega a criar a conexão. */
+    RD_CHECK(ctx, rd_viewer_start_relay("127.0.0.1", RELAY_TEST_PORT, "192.168.0.1", id, NULL, &vcb,
+                                        &viewer) == RD_ERR_INVALID_ARG);
+}
+
 static const rd_test_case CASES[] = {
+    { "relay_session",       test_relay_session },
+    { "relay_offline",       test_relay_offline },
+    { "relay_reconnect",     test_relay_reconnect },
+    { "relay_server_stop",   test_relay_server_stop_mid_session },
+    { "relay_server_down",   test_relay_server_down },
     { "loopback_session",    test_loopback_session },
     { "tiles_fallback",      test_loopback_tiles_fallback },
     { "rejected_connection", test_rejected_connection },

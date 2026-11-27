@@ -39,6 +39,13 @@ Camadas: `core` (C puro) → `platform` (APIs do SO) → `crypto` (TLS 1.3 + ide
 conhece o mbedTLS) → `session` (host/viewer) → `apps/rdesk` (UI Win32; `ui.c` = desenho owner-draw
 com GDI+ flat API, `tray.c` = bandeja). Conexões recentes: lógica em `core/history/recent.c`
 (sem I/O, testada), arquivo `%LOCALAPPDATA%\RDesk\recent.txt` (nunca guarda senha).
+Servidor de encontro/relay (M4a): protocolo `include/rd/proto/relay.h` (core), servidor
+`src/server/server.c` (lib `rd_server_lib`) + `apps/rd_server/main.c` (exe `rd_server`, porta 47080),
+cliente `src/session/relay_client.c`. App: ID digitado = via servidor; IP = rede local; endereço do
+servidor em `%LOCALAPPDATA%\RDesk\server.txt` (sem arquivo = só rede local). Por enquanto o
+servidor só compila no Windows (falta a plataforma POSIX). Testes `session.relay_*` sobem um
+servidor real em 127.0.0.1:47124. No Windows não confie em `shutdown` para acordar um `recv`
+bloqueante: espere com `rd_net_wait` (select) em fatias.
 `third_party/mbedtls` é código de terceiros vendorizado (3.6 LTS): não editar; ajustes de
 configuração ficam em `third_party/mbedtls_config/`.
 Variáveis de diagnóstico (M3): `RDESK_CAPTURE=gdi` (força GDI), `RDESK_H264_SW=1` (força encoder

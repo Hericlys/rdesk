@@ -30,6 +30,7 @@ typedef enum rd_err {
     RD_ERR_UNREACHABLE,   /* o outro PC não respondeu à conexão (firewall, IP errado, desligado) */
     RD_ERR_AUTH,          /* senha do acesso não supervisionado incorreta */
     RD_ERR_LOCKED,        /* muitas senhas erradas: bloqueado temporariamente */
+    RD_ERR_OFFLINE,       /* o PC de destino não está conectado ao servidor */
     RD_ERR_COUNT_         /* sentinela: manter por último */
 } rd_err;
 

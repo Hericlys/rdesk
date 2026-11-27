@@ -23,6 +23,7 @@ static const char *const RD_ERR_STRINGS[] = {
     [RD_ERR_UNREACHABLE]  = "host unreachable",
     [RD_ERR_AUTH]         = "wrong password",
     [RD_ERR_LOCKED]       = "locked out (too many attempts)",
+    [RD_ERR_OFFLINE]      = "peer offline",
 };
 
 _Static_assert(sizeof RD_ERR_STRINGS / sizeof RD_ERR_STRINGS[0] == RD_ERR_COUNT_,

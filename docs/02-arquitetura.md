@@ -123,6 +123,31 @@ Detalhes:
 - **Capacidades:** um bitset `uint64_t` trocado no handshake. Uma feature só é
   habilitada se os dois lados a anunciam.
 
+### 4.1 Servidor de encontro + retransmissão (M4a, implementado)
+
+Protocolo em `include/rd/proto/relay.h`; servidor em `src/server/` (biblioteca, para os
+testes) + `apps/rd_server/` (executável); cliente em `src/session/relay_client.c`.
+
+```
+ host (plantão)            rd_server :47080               viewer
+   │ CONTROL + TLS ───────────►│  ID = chave do certificado   │
+   │◄──── REGISTERED ──────────│                              │
+   │                           │◄──────── CONNECT <ID> ───────│
+   │◄──── INCOMING <token> ────│                              │
+   │ ACCEPT <token> ──────────►│ emenda os dois canos         │
+   │◄═════════════ TLS 1.3 de ponta a ponta (sessão normal) ══════════════►│
+```
+
+- O servidor **não** participa da sessão: só repassa bytes cifrados.
+- O cadastro é autenticado pela chave TLS (ninguém se cadastra com o ID de outro).
+- O viewer confere automaticamente que a chave do host corresponde ao ID digitado; um
+  servidor malicioso só consegue negar serviço.
+- Threads: 1 por conexão + 2 por retransmissão; sockets não bloqueantes com espera
+  em fatias (`rd_net_wait`) para o stop sempre acordar. Para milhares de sessões o
+  próximo passo é epoll/IOCP atrás da mesma interface.
+- Pendente: conferir a chave do servidor (pinning), PROXY protocol atrás de proxy,
+  porta POSIX da plataforma (para rodar no Linux), hole punching (M4b).
+
 ## 5. Segurança (requisito, não extra)
 
 - **TLS 1.3** com mbedTLS 3.6 LTS (vendorizado em `third_party/mbedtls`), sem
@@ -189,7 +214,7 @@ void   rd_ring_destroy(rd_ring **ring);  /* zera *ring (evita use-after-free) */
 | **M1** | LAN sem criptografia: captura DXGI → tiles+LZ4 → TCP → viewer GDI; mouse/teclado de volta | o pipeline inteiro |
 | **M2** | TLS 1.3 + identidade Ed25519 + diálogo de consentimento | segurança básica |
 | **M3** | H.264 via Media Foundation (HW, com fallback SW) + captura DXGI + keyframe sob pedido (viewer D3D11 adiado) | latência/banda |
-| **M4** | `rd_server`: rendezvous + relay + endereço externo; hole punching | fora da LAN |
+| **M4** | `rd_server`: rendezvous + relay TCP (feito: M4a); hole punching adiado (M4b) | fora da LAN |
 | **M5** | Serviço + agente por sessão (UAC/tela de login), clipboard, transferência de arquivos | uso real |
 | **M6** | Áudio WASAPI, multi-monitor, túnel TCP, qualidade adaptativa | paridade de features |
 

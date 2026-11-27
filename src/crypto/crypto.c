@@ -53,6 +53,11 @@ rd_err rd_crypto_init(void)
     return RD_OK;
 }
 
+rd_err rd_crypto_random(void *buf, size_t len)
+{
+    return psa_generate_random(buf, len) == PSA_SUCCESS ? RD_OK : RD_ERR_CRYPTO;
+}
+
 void rd_crypto_cleanup(void)
 {
     mbedtls_psa_crypto_free();

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(rdesk
-    VERSION 0.6.0
+    VERSION 0.7.0
     DESCRIPTION "RDesk - remote desktop in C17"
     LANGUAGES C)
 
@@ -31,6 +31,7 @@ add_library(rd_core STATIC
     src/core/codec/tiles.c
     src/core/codec/color.c
     src/core/proto/proto.c
+    src/core/proto/relay.c
     src/core/trust/known_hosts.c
     src/core/history/recent.c
 )
@@ -101,9 +102,24 @@ if(WIN32)
         src/session/msg_io.c
         src/session/host.c
         src/session/viewer.c
+        src/session/relay_client.c
     )
     target_link_libraries(rd_session PUBLIC rd_crypto)
     rd_target_defaults(rd_session)
+
+    # --- Servidor de encontro + retransmissão (M4) ------------------------
+    # Biblioteca (para os testes subirem um servidor real em 127.0.0.1) +
+    # executável de console. Não depende da sessão nem da UI: só do protocolo
+    # (core), da rede (platform) e do TLS do canal de controle (crypto).
+    add_library(rd_server_lib STATIC src/server/server.c)
+    target_link_libraries(rd_server_lib PUBLIC rd_crypto)
+    rd_target_defaults(rd_server_lib)
+    add_executable(rd_server apps/rd_server/main.c)
+    target_link_libraries(rd_server PRIVATE rd_server_lib)
+    rd_target_defaults(rd_server)
+    if(NOT RD_SANITIZE)
+        target_link_options(rd_server PRIVATE -static)
+    endif()
 
     # --- Camada 4: aplicativo Win32 ---------------------------------------
     add_executable(rdesk WIN32 apps/rdesk/main.c apps/rdesk/tray.c apps/rdesk/ui.c apps/rdesk/rdesk.rc)

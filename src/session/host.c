@@ -4,7 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <stdio.h>
+
 #include "msg_io.h"
+#include "relay_client.h"
 #include "rd/base/log.h"
 #include "rd/codec/color.h"
 #include "rd/codec/tiles.h"
@@ -38,7 +41,10 @@ enum {
      * novo bloqueio até 15 min. Junto com o PBKDF2 lento, inviabiliza adivinhar. */
     RD_AUTH_MAX_FAILURES = 5,
     RD_AUTH_LOCK_MS = 60000,
-    RD_AUTH_LOCK_MAX_MS = 15 * 60000
+    RD_AUTH_LOCK_MAX_MS = 15 * 60000,
+    /* Cano do servidor esperando na caixa de entrada há mais que isso: o
+     * viewer já desistiu (o handshake dele tem 10 s). */
+    RD_PENDING_MAX_AGE_MS = 8000
 };
 
 struct rd_host {
@@ -54,6 +60,18 @@ struct rd_host {
     unsigned auth_failures;
     uint32_t auth_lock_ms;
     uint64_t auth_locked_until;
+
+    /* --- Plantão no servidor (M4) ---
+     * O agente entrega canos de viewers numa "caixa de entrada" de 1 lugar;
+     * a thread do host a esvazia entre um accept e outro. pend_lock protege só
+     * os três campos pend_* (copiar um ponteiro e um texto). */
+    rd_relay_agent *agent;            /* só a thread que chama set_relay/stop */
+    char relay_server[256];           /* escrito antes de o agente existir */
+    rd_mutex *pend_lock;
+    rd_socket *pend_sock;
+    char pend_peer[RD_NET_ADDR_MAX];
+    uint64_t pend_time;
+    atomic_bool busy;                 /* atendendo uma conexão (pedido ou sessão) */
 };
 
 /* --- Thread de recepção da sessão ---------------------------------------
@@ -604,23 +622,95 @@ static void rd_host_handle(rd_host *h, rd_socket *s, const char *peer)
     rd_tls_close(&t);
 }
 
+/* Retira o cano que o agente do servidor deixou na caixa de entrada (ou NULL). */
+static rd_socket *rd_host_take_pending(rd_host *h, char peer[RD_NET_ADDR_MAX])
+{
+    rd_mutex_lock(h->pend_lock);
+    rd_socket *s = h->pend_sock;
+    bool stale = s != NULL && rd_time_ms() - h->pend_time > RD_PENDING_MAX_AGE_MS;
+    h->pend_sock = NULL;
+    memcpy(peer, h->pend_peer, RD_NET_ADDR_MAX);
+    rd_mutex_unlock(h->pend_lock);
+    if (stale) {
+        rd_net_close(&s);   /* fechar fora do lock */
+    }
+    return s;
+}
+
+static void rd_host_serve(rd_host *h, rd_socket *s, const char *peer)
+{
+    atomic_store(&h->busy, true);
+    rd_host_handle(h, s, peer);
+    atomic_store(&h->busy, false);
+}
+
 static int rd_host_thread(void *arg)
 {
     rd_host *h = arg;
     while (!atomic_load(&h->stopping)) {
         rd_socket *s = NULL;
         char peer[RD_NET_ADDR_MAX];
-        rd_err err = rd_net_accept(h->listener, RD_ACCEPT_POLL_MS, &s, peer);
-        if (err == RD_ERR_TIMEOUT) {
-            continue;
+        rd_err err = RD_ERR_TIMEOUT;
+        if (h->listener != NULL) {
+            err = rd_net_accept(h->listener, RD_ACCEPT_POLL_MS, &s, peer);
+        } else {
+            rd_sleep_ms(RD_ACCEPT_POLL_MS);   /* sem rede local: só o servidor entrega conexões */
         }
-        if (err != RD_OK) {
+        if (err == RD_OK) {
+            rd_host_serve(h, s, peer);   /* rede local */
+        } else if (err != RD_ERR_TIMEOUT) {
             rd_sleep_ms(100);
-            continue;
         }
-        rd_host_handle(h, s, peer);
+        if ((s = rd_host_take_pending(h, peer)) != NULL) {
+            rd_host_serve(h, s, peer);   /* via servidor: daqui em diante é igual */
+        }
     }
+    rd_socket *left = rd_host_take_pending(h, (char[RD_NET_ADDR_MAX]){ 0 });
+    rd_net_close(&left);
     return 0;
+}
+
+/* --- Callbacks do agente do servidor (rodam na thread do agente) ---------- */
+
+static void rd_host_on_relay_incoming(void *user, rd_socket **s, const char *peer)
+{
+    rd_host *h = user;
+    if (atomic_load(&h->busy) || atomic_load(&h->stopping)) {
+        return;   /* uma sessão por vez: o agente fecha o cano e o viewer recebe erro */
+    }
+    rd_mutex_lock(h->pend_lock);
+    if (h->pend_sock == NULL) {
+        h->pend_sock = *s;
+        *s = NULL;
+        h->pend_time = rd_time_ms();
+        /* O usuário vê no pedido de acesso que a conexão veio pela internet. */
+        snprintf(h->pend_peer, sizeof h->pend_peer, "%s (via servidor)", peer);
+    }
+    rd_mutex_unlock(h->pend_lock);
+}
+
+static void rd_host_on_relay_status(void *user, rd_err st)
+{
+    rd_host *h = user;
+    h->cb.event(h->cb.user, RD_HOST_RELAY_STATUS, h->relay_server, "", st);
+}
+
+rd_err rd_host_set_relay(rd_host *h, const char *server, uint16_t port)
+{
+    if (h == NULL) {
+        return RD_ERR_INVALID_ARG;
+    }
+    rd_relay_agent_stop(&h->agent);
+    if (server == NULL || server[0] == '\0') {
+        return RD_OK;
+    }
+    if (strlen(server) >= sizeof h->relay_server) {
+        return RD_ERR_INVALID_ARG;
+    }
+    memcpy(h->relay_server, server, strlen(server) + 1);   /* antes de o agente existir */
+    rd_relay_agent_callbacks cb = { .incoming = rd_host_on_relay_incoming,
+                                    .status = rd_host_on_relay_status, .user = h };
+    return rd_relay_agent_start(server, port, h->id, &cb, &h->agent);
 }
 
 rd_err rd_host_start(uint16_t port, const rd_identity *id, const rd_host_callbacks *cb,
@@ -638,9 +728,13 @@ rd_err rd_host_start(uint16_t port, const rd_identity *id, const rd_host_callbac
     h->cb = *cb;
     atomic_init(&h->stopping, false);
     atomic_init(&h->session_stop, false);
+    atomic_init(&h->busy, false);
 
     rd_err err = rd_mutex_create(&h->lock);
     if (err == RD_OK) {
+        err = rd_mutex_create(&h->pend_lock);
+    }
+    if (err == RD_OK && port != 0) {
         err = rd_net_listen(port, &h->listener);
     }
     if (err == RD_OK) {
@@ -648,6 +742,7 @@ rd_err rd_host_start(uint16_t port, const rd_identity *id, const rd_host_callbac
     }
     if (err != RD_OK) {
         rd_net_close(&h->listener);
+        rd_mutex_destroy(&h->pend_lock);
         rd_mutex_destroy(&h->lock);
         free(h);
         return err;
@@ -679,8 +774,11 @@ void rd_host_stop(rd_host **host)
     rd_host *h = *host;
     atomic_store(&h->stopping, true);
     rd_host_end_session(h);
+    /* Agente primeiro: depois do stop dele, ninguém mais põe nada na caixa de entrada. */
+    rd_relay_agent_stop(&h->agent);
     rd_thread_join(&h->thread, NULL);   /* o accept tem timeout: volta logo */
     rd_net_close(&h->listener);
+    rd_mutex_destroy(&h->pend_lock);
     rd_mutex_destroy(&h->lock);
     free(h);
     *host = NULL;

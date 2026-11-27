@@ -15,6 +15,7 @@
  * reinstalação ou de ataque (alguém se passando pelo PC) e o usuário é avisado.
  */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -34,6 +35,15 @@ enum {
  * a verificação interna usa sempre os 32 bytes completos.
  */
 void rd_fp_to_id(const uint8_t fp[RD_FP_SIZE], char out[RD_ID_STR_SIZE]);
+
+/*
+ * Interpreta um ID digitado pelo usuário e devolve a forma canônica
+ * ("XXXX-XXXX-XXXX-XXXX"). Tolerante como o Base32 de Crockford manda:
+ * minúsculas viram maiúsculas, espaços/hífens são ignorados, O vira 0 e
+ * I/L viram 1 (ninguém precisa saber quais letras não existem no ID).
+ * false = não é um ID (ex.: é um IP ou nome de PC).
+ */
+bool rd_id_normalize(const char *in, char out[RD_ID_STR_SIZE]);
 
 typedef enum rd_trust_state {
     RD_TRUST_KNOWN,     /* chave já confirmada antes */

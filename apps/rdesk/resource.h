@@ -12,4 +12,7 @@
 #define IDC_RENAME_EDIT 211
 #define IDC_RENAME_HINT 212
 
+#define IDD_SERVER      220
+#define IDC_SERVER_EDIT 221
+
 #endif /* RDESK_RESOURCE_H */

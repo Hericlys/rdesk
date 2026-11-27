@@ -6,3 +6,5 @@ compile_commands.json
 *.obj
 *.exe
 *.pdb
+# Chave privada do servidor (rd_server --identity): nunca vai para o Git.
+rd_server_identity.bin

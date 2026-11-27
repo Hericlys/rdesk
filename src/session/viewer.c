@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "msg_io.h"
+#include "relay_client.h"
 #include "rd/base/log.h"
 #include "rd/codec/color.h"
 #include "rd/codec/tiles.h"
@@ -27,8 +28,15 @@ enum {
 };
 
 struct rd_viewer {
-    char host[RD_HOST_MAX];
+    char host[RD_HOST_MAX];   /* IP/nome (rede local) ou ID canônico (via servidor) */
     uint16_t port;
+    /* Via servidor (M4): conecta no servidor e pede o ID em `host`. */
+    bool via_relay;
+    char relay[RD_HOST_MAX];
+    uint16_t relay_port;
+    /* Cano ainda esperando o host atender: publicado para o stop poder
+     * cancelar a espera. Liberado SÓ pelo stop, depois do join (igual ao tls). */
+    _Atomic(rd_socket *) dial;
     const rd_identity *id;          /* emprestada */
     rd_viewer_callbacks cb;
     rd_thread *thread;
@@ -85,7 +93,18 @@ static rd_err rd_viewer_handshake(rd_viewer *v, rd_tls *t)
     }
     uint8_t fp[RD_FP_SIZE];
     rd_tls_peer_fingerprint(t, fp);
-    if (!v->cb.verify(v->cb.user, v->host, fp)) {
+    if (v->via_relay) {
+        /* Conectando pelo ID, a conferência é automática: o ID que a pessoa
+         * DIGITOU tem que ser exatamente o derivado da chave que o host provou
+         * ter. Um servidor malicioso que nos ligasse a outro PC cai aqui. É a
+         * mesma checagem que a pessoa faria olhando a tela do outro PC. */
+        char got[RD_ID_STR_SIZE];
+        rd_fp_to_id(fp, got);
+        if (strcmp(got, v->host) != 0) {
+            rd_log_write(RD_LOG_WARN, "viewer", "relay gave us %s instead of %s", got, v->host);
+            return RD_ERR_UNTRUSTED;
+        }
+    } else if (!v->cb.verify(v->cb.user, v->host, fp)) {
         return RD_ERR_UNTRUSTED;   /* o usuário não confirmou o ID: nem manda o HELLO */
     }
     if (atomic_load(&v->stopping)) {
@@ -290,15 +309,41 @@ static rd_err rd_viewer_on_h264(rd_viewer *v, const uint8_t *p, size_t len)
     return RD_OK;
 }
 
+/* Via servidor: pede o host pelo ID e espera ele atender. Em RD_OK, *out é o
+ * cano até o host (posse do chamador). */
+static rd_err rd_viewer_dial_relay(rd_viewer *v, rd_socket **out)
+{
+    rd_socket *s = NULL;
+    rd_err err = rd_relay_dial_begin(v->relay, v->relay_port, v->host, &s);
+    if (err != RD_OK) {
+        return err;
+    }
+    /* Mesmo protocolo do tls: publica, depois confere `stopping`. Quem libera
+     * o socket publicado é o stop (depois do join), nunca esta thread. */
+    atomic_store(&v->dial, s);
+    if (atomic_load(&v->stopping)) {
+        return RD_ERR_CLOSED;
+    }
+    if ((err = rd_relay_dial_finish(s)) != RD_OK) {
+        return err;
+    }
+    /* O rd_tls_create vai assumir o socket: tira da vista do stop antes. A
+     * janela sem cancelamento é só a criação do TLS (sem rede). */
+    *out = atomic_exchange(&v->dial, NULL);
+    return RD_OK;
+}
+
 static rd_err rd_viewer_run(rd_viewer *v)
 {
     rd_socket *s = NULL;
-    rd_err err = rd_net_connect(v->host, v->port, RD_CONNECT_TIMEOUT_MS, &s);
+    rd_err err = v->via_relay ? rd_viewer_dial_relay(v, &s)
+                              : rd_net_connect(v->host, v->port, RD_CONNECT_TIMEOUT_MS, &s);
     if (err != RD_OK) {
         /* Timeout AQUI significa "o PC nem respondeu" (firewall/IP), diferente de
          * um timeout mais adiante (ninguém clicou no pedido): códigos separados
-         * para a UI dar o diagnóstico certo. */
-        return err == RD_ERR_TIMEOUT ? RD_ERR_UNREACHABLE : err;
+         * para a UI dar o diagnóstico certo. (Via servidor, TIMEOUT = o host não
+         * atendeu; o servidor sem resposta já vem como UNREACHABLE.) */
+        return (err == RD_ERR_TIMEOUT && !v->via_relay) ? RD_ERR_UNREACHABLE : err;
     }
     rd_tls *t = NULL;
     if ((err = rd_tls_create(&s, v->id, RD_TLS_CLIENT, &t)) != RD_OK) {   /* s vira posse do TLS */
@@ -375,12 +420,14 @@ static int rd_viewer_thread(void *arg)
     return 0;
 }
 
-rd_err rd_viewer_start(const char *host, uint16_t port, const rd_identity *id,
-                       const char *password, const rd_viewer_callbacks *cb, rd_viewer **out)
+static rd_err rd_viewer_launch(const char *host, uint16_t port, const char *relay, uint16_t relay_port,
+                               const rd_identity *id, const char *password,
+                               const rd_viewer_callbacks *cb, rd_viewer **out)
 {
     size_t pw_len = password ? strlen(password) : 0;
     if (host == NULL || id == NULL || cb == NULL || cb->event == NULL || cb->verify == NULL ||
-        out == NULL || strlen(host) >= RD_HOST_MAX || pw_len > RD_MAX_PASSWORD) {
+        out == NULL || strlen(host) >= RD_HOST_MAX || pw_len > RD_MAX_PASSWORD ||
+        (relay != NULL && strlen(relay) >= RD_HOST_MAX)) {
         return RD_ERR_INVALID_ARG;
     }
     *out = NULL;
@@ -394,10 +441,16 @@ rd_err rd_viewer_start(const char *host, uint16_t port, const rd_identity *id,
         v->password_len = pw_len;
     }
     v->port = port;
+    if (relay != NULL) {
+        v->via_relay = true;
+        memcpy(v->relay, relay, strlen(relay) + 1);
+        v->relay_port = relay_port;
+    }
     v->id = id;
     v->cb = *cb;
     atomic_init(&v->stopping, false);
     atomic_init(&v->tls, NULL);
+    atomic_init(&v->dial, NULL);
     atomic_init(&v->ready, false);
     atomic_init(&v->h264_active, false);
 
@@ -412,6 +465,23 @@ rd_err rd_viewer_start(const char *host, uint16_t port, const rd_identity *id,
     }
     *out = v;
     return RD_OK;
+}
+
+rd_err rd_viewer_start(const char *host, uint16_t port, const rd_identity *id,
+                       const char *password, const rd_viewer_callbacks *cb, rd_viewer **out)
+{
+    return rd_viewer_launch(host, port, NULL, 0, id, password, cb, out);
+}
+
+rd_err rd_viewer_start_relay(const char *relay, uint16_t relay_port, const char *target_id,
+                             const rd_identity *id, const char *password,
+                             const rd_viewer_callbacks *cb, rd_viewer **out)
+{
+    char canon[RD_ID_STR_SIZE];
+    if (relay == NULL || relay[0] == '\0' || !rd_id_normalize(target_id, canon)) {
+        return RD_ERR_INVALID_ARG;
+    }
+    return rd_viewer_launch(canon, 0, relay, relay_port, id, password, cb, out);
 }
 
 void rd_viewer_stop(rd_viewer **viewer)
@@ -432,10 +502,16 @@ void rd_viewer_stop(rd_viewer **viewer)
         }
         rd_tls_shutdown(t);                 /* destrava o recv/handshake da thread de rede */
     }
+    rd_socket *dial = atomic_load(&v->dial);
+    if (dial != NULL) {
+        rd_net_shutdown(dial);              /* destrava a espera pelo host (via servidor) */
+    }
 
     rd_thread_join(&v->thread, NULL);
     t = atomic_exchange(&v->tls, NULL);
     rd_tls_close(&t);   /* seguro: nenhuma outra thread usa mais a conexão */
+    dial = atomic_exchange(&v->dial, NULL);
+    rd_net_close(&dial);   /* só sobra se a conexão via servidor falhou antes do TLS */
     rd_mutex_destroy(&v->fb_lock);
     free(v->fb);
     free(v->fb_back);

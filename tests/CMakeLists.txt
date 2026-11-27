@@ -9,16 +9,17 @@ add_executable(rd_core_tests
     test_trust.c
     test_color.c
     test_recent.c
+    test_relay.c
 )
 target_link_libraries(rd_core_tests PRIVATE rd_core rd_platform)
 if(WIN32)
     target_sources(rd_core_tests PRIVATE test_session.c test_crypto.c test_video.c)
-    target_link_libraries(rd_core_tests PRIVATE rd_session)
+    target_link_libraries(rd_core_tests PRIVATE rd_session rd_server_lib)
 endif()
 rd_target_defaults(rd_core_tests)
 
 # Uma entrada no CTest por suite: uma falha aponta direto o módulo quebrado.
-foreach(suite bytes arena ring misc proto tiles trust color recent)
+foreach(suite bytes arena ring misc proto tiles trust color recent relay)
     add_test(NAME core.${suite} COMMAND rd_core_tests ${suite})
 endforeach()
 

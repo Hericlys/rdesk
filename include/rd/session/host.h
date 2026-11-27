@@ -30,7 +30,11 @@ typedef enum rd_host_event {
     RD_HOST_SESSION_STARTED_UNATTENDED,   /* entrou com a senha (sem pedido de aceite) */
     RD_HOST_SESSION_ENDED,     /* err = motivo (RD_OK = encerramento normal) */
     RD_HOST_REJECTED,          /* o usuário local recusou */
-    RD_HOST_AUTH_FAILED        /* senha errada (RD_ERR_AUTH) ou bloqueada (RD_ERR_LOCKED) */
+    RD_HOST_AUTH_FAILED,       /* senha errada (RD_ERR_AUTH) ou bloqueada (RD_ERR_LOCKED) */
+    /* Plantão no servidor (M4): err = RD_OK online; senão o motivo de estar
+     * fora. peer = endereço do servidor; peer_id = "". Vem da thread do
+     * agente do servidor (não da thread do host). */
+    RD_HOST_RELAY_STATUS
 } rd_host_event;
 
 /* peer = endereço IP do viewer; peer_id = ID dele (rd_fp_to_id), já
@@ -50,10 +54,19 @@ typedef struct rd_host_callbacks {
 
 typedef struct rd_host rd_host;
 
-/* RD_ERR_BUSY se a porta já está em uso. `id` é emprestado e precisa viver até
- * rd_host_stop(). Posse: o chamador libera o host com rd_host_stop(). */
+/* RD_ERR_BUSY se a porta já está em uso. port = 0: não escuta na rede local
+ * (só recebe conexões pelo servidor, ver rd_host_set_relay). `id` é emprestado
+ * e precisa viver até rd_host_stop(). Posse: liberar com rd_host_stop(). */
 rd_err rd_host_start(uint16_t port, const rd_identity *id, const rd_host_callbacks *cb,
                      rd_host **out);
+
+/*
+ * Liga (server != NULL/"") ou desliga o plantão no servidor de encontro: o PC
+ * fica alcançável pelo ID, de qualquer rede. Pode ser chamado de novo para
+ * trocar de servidor. Bloqueia até ~5 s ao desligar (espera a thread do
+ * agente). Chamar da mesma thread que chama rd_host_stop().
+ */
+rd_err rd_host_set_relay(rd_host *host, const char *server, uint16_t port);
 
 /* Encerra a sessão atual (se houver) e continua escutando. Thread-safe. */
 void rd_host_end_session(rd_host *host);

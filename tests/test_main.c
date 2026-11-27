@@ -27,6 +27,7 @@ static const rd_suite SUITES[] = {
     { "trust", rd_tests_trust },
     { "color", rd_tests_color },
     { "recent", rd_tests_recent },
+    { "relay", rd_tests_relay },
 #ifdef _WIN32
     { "crypto",  rd_tests_crypto  },
     { "video",   rd_tests_video   },

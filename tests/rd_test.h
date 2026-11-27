@@ -48,6 +48,7 @@ const rd_test_case *rd_tests_proto(size_t *count);
 const rd_test_case *rd_tests_tiles(size_t *count);
 const rd_test_case *rd_tests_trust(size_t *count);
 const rd_test_case *rd_tests_recent(size_t *count);
+const rd_test_case *rd_tests_relay(size_t *count);
 const rd_test_case *rd_tests_color(size_t *count);
 #ifdef _WIN32
 const rd_test_case *rd_tests_crypto(size_t *count);    /* identidade + TLS: só Windows por ora */

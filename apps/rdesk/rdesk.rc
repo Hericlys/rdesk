@@ -6,8 +6,8 @@
 1 24 "rdesk.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,6,0,0
- PRODUCTVERSION 0,6,0,0
+ FILEVERSION 0,7,0,0
+ PRODUCTVERSION 0,7,0,0
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
 BEGIN
@@ -17,8 +17,8 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "RDesk - acesso remoto"
             VALUE "ProductName", "RDesk"
-            VALUE "FileVersion", "0.6.0"
-            VALUE "ProductVersion", "0.6.0"
+            VALUE "FileVersion", "0.7.0"
+            VALUE "ProductVersion", "0.7.0"
             VALUE "OriginalFilename", "rdesk.exe"
         END
     END
@@ -55,4 +55,18 @@ BEGIN
     EDITTEXT IDC_RENAME_EDIT, 8, 22, 214, 13, ES_AUTOHSCROLL | WS_TABSTOP
     DEFPUSHBUTTON "Salvar", IDOK, 110, 48, 54, 16
     PUSHBUTTON "Cancelar", IDCANCEL, 168, 48, 54, 16
+END
+
+/* Diálogo "Servidor": endereço do servidor de encontro (M4). Vazio = só rede local. */
+IDD_SERVER DIALOGEX 0, 0, 250, 96
+STYLE DS_MODALFRAME | DS_CENTER | DS_SHELLFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "RDesk — servidor"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Endereço do servidor do RDesk. Com ele, este PC fica acessível pelo ID de qualquer lugar e você pode conectar em outros pelo ID.",
+          -1, 8, 8, 234, 26
+    LTEXT "Ex.: 127.0.0.1  ou  relay.exemplo.com:47080   (vazio = só rede local)", -1, 8, 36, 234, 10
+    EDITTEXT IDC_SERVER_EDIT, 8, 50, 234, 13, ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "Salvar", IDOK, 134, 74, 54, 16
+    PUSHBUTTON "Cancelar", IDCANCEL, 188, 74, 54, 16
 END

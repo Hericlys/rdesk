@@ -1,5 +1,5 @@
 /*
- * rdesk.exe: interface Win32 do RDesk (0.6: visual novo + conexões recentes).
+ * rdesk.exe: interface Win32 do RDesk (0.7: conexão pelo ID via servidor).
  *
  * Esta é a camada mais externa: só sabe desenhar janelas e repassar eventos.
  * Toda a lógica de rede, vídeo e criptografia está em rd_session/rd_crypto.
@@ -35,6 +35,7 @@ enum { RD_DWMWA_CAPTION_COLOR = 35 };
 #include "ui.h"
 #include "rd/base/err.h"
 #include "rd/history/recent.h"
+#include "rd/proto/relay.h"
 #include "rd/crypto/crypto.h"
 #include "rd/crypto/identity.h"
 #include "rd/crypto/password.h"
@@ -54,7 +55,7 @@ enum { RD_DWMWA_CAPTION_COLOR = 35 };
 enum {
     ID_EDIT_IP = 101, ID_BTN_CONNECT, ID_BTN_END, ID_EDIT_CONN_PW, ID_CHK_UNATTENDED, ID_BTN_SETPW,
     ID_CHK_AUTOSTART, ID_TRAY_OPEN, ID_TRAY_END, ID_TRAY_EXIT,
-    ID_LIST_RECENT, ID_BTN_COPY, ID_RECENT_CONNECT, ID_RECENT_RENAME, ID_RECENT_REMOVE,
+    ID_LIST_RECENT, ID_BTN_COPY, ID_RECENT_CONNECT, ID_RECENT_RENAME, ID_RECENT_REMOVE, ID_BTN_SERVER,
     ID_MON_FIRST = 1000   /* menu "Telas" do viewer: ID_MON_FIRST + índice */
 };
 
@@ -85,6 +86,14 @@ typedef enum status_kind {
     ST_SESSION    /* vermelho: ESTE PC ESTÁ SENDO CONTROLADO */
 } status_kind;
 
+/* Situação do plantão no servidor de encontro (rodapé da coluna esquerda). */
+typedef enum relay_state {
+    RELAY_UNSET,        /* nenhum servidor configurado: só rede local */
+    RELAY_CONNECTING,   /* configurado, ainda sem resposta */
+    RELAY_ONLINE,       /* cadastrado: alcançável pelo ID */
+    RELAY_OFFLINE       /* caiu ou não conecta; o agente tenta de novo sozinho */
+} relay_state;
+
 /* Posições dos elementos (pixels já escalados pelo DPI). Calculadas num lugar
  * só (main_layout) e usadas tanto para mover os controles quanto para pintar:
  * assim desenho e controles nunca ficam desalinhados. */
@@ -109,6 +118,14 @@ typedef struct app_state {
     bool id_copied;                  /* mostra "ID copiado" por alguns segundos */
     rd_recent_list recent;           /* conexões recentes (só a thread da UI) */
     char recent_path[RD_PATH_MAX];   /* só leitura depois do WinMain */
+    /* Servidor de encontro (M4). Só a thread da UI lê/escreve. relay_host
+     * vazio = só rede local. */
+    HWND btn_server;
+    char server_path[RD_PATH_MAX];
+    char relay_host[256];
+    uint16_t relay_port;
+    relay_state relay;
+    rd_err relay_err;
     rd_host *host;
     bool session_active;
     bool tray_hint_shown;            /* avisou uma vez que fechar = ir para a bandeja */
@@ -229,13 +246,15 @@ typedef enum viewer_phase {
     PHASE_AUTH,             /* senha enviada: o outro PC está conferindo */
     PHASE_AWAITING_PEER,    /* pedido enviado: esperando o "sim" no outro PC */
     PHASE_AWAITING_PEER_NOUA, /* idem, mas a senha foi ignorada (não supervisionado desligado lá) */
+    PHASE_RELAY,            /* via servidor: esperando o outro PC atender */
     PHASE_COUNT_
 } viewer_phase;
 
 typedef struct viewer_win {
     HWND hwnd;           /* escrito antes do rd_viewer_start; só leitura depois */
     rd_viewer *v;
-    wchar_t target[128];
+    wchar_t target[128]; /* IP/nome, ou o ID canônico quando via servidor */
+    bool via_relay;      /* escrito antes do rd_viewer_start; só leitura depois */
     RECT dst;            /* onde a imagem foi desenhada (para mapear o mouse) */
     uint32_t src_w, src_h;
     bool codec_shown;
@@ -406,6 +425,34 @@ static bool on_viewer_verify(void *user, const char *host, const uint8_t fp[RD_F
     return yes;
 }
 
+/* Erros da conexão pela internet (via servidor): mesmos códigos, outro
+ * significado. Ex.: UNREACHABLE aqui é o SERVIDOR que não respondeu. */
+static const wchar_t *viewer_relay_error_text(rd_err err)
+{
+    switch (err) {
+    case RD_ERR_OFFLINE:
+        return L"O computador com esse ID não está conectado ao servidor agora.\n\n"
+               L"Confira o ID e se o RDesk está aberto lá, com o rodapé dizendo "
+               L"\"Servidor: online\".";
+    case RD_ERR_TIMEOUT:
+        return L"O outro computador está online, mas não atendeu a tempo.\n\n"
+               L"Ele pode estar ocupado com outra sessão. Tente de novo em instantes.";
+    case RD_ERR_UNREACHABLE:
+    case RD_ERR_NOT_FOUND:
+        return L"Não foi possível falar com o SERVIDOR do RDesk.\n\n"
+               L"Confira o endereço do servidor (botão de engrenagem no rodapé) e a "
+               L"conexão com a internet.";
+    case RD_ERR_BUSY:
+        return L"O servidor está lotado no momento. Tente de novo em instantes.";
+    case RD_ERR_UNTRUSTED:
+        return L"O computador que respondeu NÃO tem o ID que você digitou.\n\n"
+               L"A conexão foi cancelada por segurança (o servidor pode estar com "
+               L"problema ou alguém tentou se passar pelo outro PC).";
+    default:
+        return NULL;   /* o resto tem o mesmo sentido da rede local */
+    }
+}
+
 static const wchar_t *viewer_error_text(rd_err err)
 {
     switch (err) {
@@ -493,6 +540,8 @@ static void viewer_paint(HWND hwnd, viewer_win *vw)
         SelectObject(hdc, g_app.fonts.title);
         static const wchar_t *const TEXT[] = {
             [PHASE_CONNECTING] = L"Conectando…",
+            [PHASE_RELAY] = L"Conectando pela internet (via servidor)…\n\n"
+                            L"Esperando o outro computador atender.",
             [PHASE_CONFIRM_ID] = L"Confira o ID do outro computador na janela de confirmação\n"
                                  L"(o pedido de acesso só aparece lá depois do seu \"Sim\").",
             [PHASE_AUTH] = L"Conferindo a senha no outro computador…",
@@ -621,21 +670,25 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (ev == RD_VIEWER_CONNECTED) {
             recent_record(vw->target, vw->peer_id);   /* entra (ou sobe) na lista de acesso rápido */
             wchar_t title[200];
-            swprintf(title, sizeof title / sizeof title[0], L"RDesk — controlando %ls", vw->target);
+            swprintf(title, sizeof title / sizeof title[0], L"RDesk — controlando %ls%ls", vw->target,
+                     vw->via_relay ? L"  ·  via servidor" : L"");
             SetWindowTextW(hwnd, title);
         } else if (ev == RD_VIEWER_RESIZED || ev == RD_VIEWER_FRAME) {
             if (ev == RD_VIEWER_FRAME && !vw->codec_shown && vw->v != NULL) {
                 /* Mostra o codec negociado no título (útil para diagnosticar). */
                 vw->codec_shown = true;
                 wchar_t title[220];
-                swprintf(title, sizeof title / sizeof title[0], L"RDesk — controlando %ls  ·  %ls",
-                         vw->target, rd_viewer_is_h264(vw->v) ? L"H.264" : L"tiles");
+                swprintf(title, sizeof title / sizeof title[0], L"RDesk — controlando %ls  ·  %ls%ls",
+                         vw->target, rd_viewer_is_h264(vw->v) ? L"H.264" : L"tiles",
+                         vw->via_relay ? L"  ·  via servidor" : L"");
                 SetWindowTextW(hwnd, title);
             }
             InvalidateRect(hwnd, NULL, FALSE);
         } else if (ev == RD_VIEWER_CLOSED) {
             if (err != RD_OK) {
-                MessageBoxW(hwnd, viewer_error_text(err), L"RDesk", MB_OK | MB_ICONINFORMATION);
+                const wchar_t *relay_text = vw->via_relay ? viewer_relay_error_text(err) : NULL;
+                MessageBoxW(hwnd, relay_text ? relay_text : viewer_error_text(err), L"RDesk",
+                            MB_OK | MB_ICONINFORMATION);
             }
             DestroyWindow(hwnd);
         }
@@ -716,12 +769,31 @@ static LRESULT CALLBACK viewer_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-/* password: senha do acesso não supervisionado do outro PC ("" = pedir aceite). */
+/*
+ * target: um ID ("93PB-6EYG-5DVC-MXZR", do jeito que for digitado) conecta
+ * pela internet via servidor; qualquer outra coisa (IP, nome do PC) é rede
+ * local, como antes. password: senha do acesso não supervisionado ("" = pedir aceite).
+ */
 static void viewer_open(const wchar_t *target, const wchar_t *password)
 {
     char host8[256];
     if (WideCharToMultiByte(CP_UTF8, 0, target, -1, host8, sizeof host8, NULL, NULL) == 0) {
         MessageBoxW(g_app.main, L"Endereço inválido.", L"RDesk", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    char canon[RD_ID_STR_SIZE];
+    const bool via_relay = rd_id_normalize(host8, canon);
+    if (via_relay && strcmp(canon, g_app.my_id) == 0) {
+        MessageBoxW(g_app.main, L"Esse é o ID deste computador. Digite o ID do OUTRO computador.",
+                    L"RDesk", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (via_relay && g_app.relay_host[0] == '\0') {
+        MessageBoxW(g_app.main,
+                    L"Para conectar pelo ID é preciso um servidor do RDesk.\n\n"
+                    L"Configure o endereço do servidor no botão de engrenagem, no rodapé "
+                    L"da coluna \"Seu ID\". Na mesma rede, você também pode digitar o IP.",
+                    L"RDesk", MB_OK | MB_ICONINFORMATION);
         return;
     }
     char pw8[RD_MAX_PASSWORD + 1] = "";
@@ -734,12 +806,20 @@ static void viewer_open(const wchar_t *target, const wchar_t *password)
     if (vw == NULL) {
         return;
     }
-    wcsncpy(vw->target, target, sizeof vw->target / sizeof vw->target[0] - 1);
-    vw->phase = PHASE_CONNECTING;
+    if (via_relay) {
+        utf8_to_wide(canon, vw->target, (int)(sizeof vw->target / sizeof vw->target[0]));
+        /* Via servidor o verify não roda (o ID é conferido na sessão): o ID
+         * para a lista de recentes já é o digitado. */
+        memcpy(vw->peer_id, canon, sizeof vw->peer_id);
+    } else {
+        wcsncpy(vw->target, target, sizeof vw->target / sizeof vw->target[0] - 1);
+    }
+    vw->via_relay = via_relay;
+    vw->phase = via_relay ? PHASE_RELAY : PHASE_CONNECTING;
     atomic_init(&vw->closing, false);
 
     wchar_t title[200];
-    swprintf(title, sizeof title / sizeof title[0], L"RDesk — conectando a %ls…", target);
+    swprintf(title, sizeof title / sizeof title[0], L"RDesk — conectando a %ls…", vw->target);
     HWND hwnd = CreateWindowExW(0, VIEWER_CLASS, title, WS_OVERLAPPEDWINDOW,
                                 CW_USEDEFAULT, CW_USEDEFAULT,
                                 scale_px(g_app.main, 1280), scale_px(g_app.main, 760),
@@ -752,7 +832,9 @@ static void viewer_open(const wchar_t *target, const wchar_t *password)
      * join da thread de rede: os callbacks podem usar vw com segurança). */
     vw->hwnd = hwnd;
     rd_viewer_callbacks cb = { .event = on_viewer_event, .verify = on_viewer_verify, .user = vw };
-    rd_err err = rd_viewer_start(host8, RD_DEFAULT_PORT, g_app.identity, pw8, &cb, &vw->v);
+    rd_err err = via_relay
+        ? rd_viewer_start_relay(g_app.relay_host, g_app.relay_port, canon, g_app.identity, pw8, &cb, &vw->v)
+        : rd_viewer_start(host8, RD_DEFAULT_PORT, g_app.identity, pw8, &cb, &vw->v);
     SecureZeroMemory(pw8, sizeof pw8);   /* o viewer tem a própria cópia (e a apaga ao enviar) */
     if (err != RD_OK) {
         MessageBoxW(hwnd, viewer_error_text(err), L"RDesk", MB_OK | MB_ICONWARNING);
@@ -770,7 +852,7 @@ static void viewer_open(const wchar_t *target, const wchar_t *password)
  * Coordenadas pensadas em 96 DPI (escala 100%) e convertidas por R(): com
  * 150% de escala tudo fica 1,5x maior, sem texto cortado nem borrado. */
 
-enum { MAIN_W = 840, MAIN_H = 572 };   /* área interna da janela, em 96 DPI */
+enum { MAIN_W = 840, MAIN_H = 584 };   /* área interna da janela, em 96 DPI */
 
 static int S(int v)
 {
@@ -809,7 +891,7 @@ static void main_layout(void)
     const int d1 = box_y + box_h + 20, d2 = d1 + 138;
 
     /* Coluna da esquerda: "Este computador". */
-    L->card_me = R(20, 20, 330, 532);
+    L->card_me = R(20, 20, 330, 544);
     L->id_text = R(44, 62, 244, 34);
     L->ips_text = R(44, 100, 282, 40);
     L->status_box = R(44, box_y, 282, box_h);
@@ -821,7 +903,7 @@ static void main_layout(void)
     L->ua_text = R(44, d1 + 44, 282, 36);
     L->auto_title = R(44, d2 + 18, 220, 22);
     L->auto_text = R(44, d2 + 44, 282, 36);
-    L->footer = R(44, 518, 282, 20);
+    L->footer = R(44, 524, 244, 32);   /* situação do servidor + engrenagem à direita */
 
     /* Coluna da direita: conectar + recentes. */
     L->card_conn = R(370, 20, 450, 186);
@@ -829,12 +911,13 @@ static void main_layout(void)
     L->conn_sub = R(394, 66, 402, 20);
     L->frame_ip = R(394, 100, 282, 40);
     L->frame_pw = R(394, 148, 282, 40);
-    L->card_recent = R(370, 222, 450, 330);
+    L->card_recent = R(370, 222, 450, 342);
     L->recent_title = R(394, 242, 250, 24);
     L->recent_hint = R(560, 245, 236, 20);
-    L->list = R(382, 278, 426, 262);
+    L->list = R(382, 278, 426, 274);
 
     move_to(g_app.btn_copy, R(290, 63, 36, 32));
+    move_to(g_app.btn_server, R(290, 524, 36, 32));
     move_to(g_app.btn_end, R(58, box_y + box_h - 14 - 34, 254, 34));
     ShowWindow(g_app.btn_end, s ? SW_SHOWNA : SW_HIDE);
     move_to(g_app.tog_ua, R(282, d1 + 16, 44, 26));
@@ -892,6 +975,42 @@ static void paint_frame(HDC dc, const RECT *frame, HWND edit)
     ui_round_rect(dc, frame, S(8), UI_CARD, focused ? UI_ACCENT : UI_INPUT_BORDER, focused ? S(2) : 1);
 }
 
+/* Rodapé: bolinha + situação do servidor (o que diz se o PC está alcançável
+ * pelo ID). A engrenagem ao lado abre a configuração. */
+static void paint_relay_footer(HDC dc)
+{
+    const main_layout_rects *L = &g_app.lay;
+    wchar_t text[300], host[256];
+    utf8_to_wide(g_app.relay_host, host, 256);
+    COLORREF dot = UI_MUTED;
+    switch (g_app.relay) {
+    case RELAY_ONLINE:
+        dot = UI_SUCCESS;
+        swprintf(text, sizeof text / sizeof text[0], L"Servidor: online (%ls)", host);
+        break;
+    case RELAY_CONNECTING:
+        dot = UI_WARN;
+        swprintf(text, sizeof text / sizeof text[0], L"Servidor: conectando a %ls…", host);
+        break;
+    case RELAY_OFFLINE: {
+        dot = UI_DANGER;
+        wchar_t why[64];
+        utf8_to_wide(rd_err_str(g_app.relay_err), why, 64);
+        swprintf(text, sizeof text / sizeof text[0], L"Servidor: sem conexão (%ls)", why);
+        break;
+    }
+    case RELAY_UNSET:
+    default:
+        swprintf(text, sizeof text / sizeof text[0], L"Servidor não configurado: só rede local");
+        break;
+    }
+    int cy = (L->footer.top + L->footer.bottom) / 2;
+    ui_circle(dc, L->footer.left + S(5), cy, S(4), dot);
+    RECT ft = L->footer;
+    ft.left += S(16);
+    ui_text(dc, g_app.fonts.small, UI_MUTED, &ft, text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+}
+
 static void main_paint(HWND hwnd)
 {
     PAINTSTRUCT ps;
@@ -914,7 +1033,17 @@ static void main_paint(HWND hwnd)
     ui_text(dc, F->small_bold, UI_MUTED, &r, L"SEU ID", DT_SINGLELINE | DT_VCENTER);
     wchar_t wid[RD_ID_STR_SIZE];
     utf8_to_wide(g_app.my_id, wid, RD_ID_STR_SIZE);
-    ui_text(dc, F->id, UI_TEXT, &L->id_text, wid, DT_SINGLELINE | DT_VCENTER);
+    /* O ID precisa aparecer INTEIRO (a pessoa vai ditá-lo). Letras largas como
+     * M e W mudam a largura: se não couber na fonte grande, usa a menor. */
+    HFONT idf = F->id;
+    SIZE ext = { 0 };
+    HGDIOBJ prev = SelectObject(dc, idf);
+    GetTextExtentPoint32W(dc, wid, (int)wcslen(wid), &ext);
+    SelectObject(dc, prev);
+    if (ext.cx > L->id_text.right - L->id_text.left) {
+        idf = F->title;
+    }
+    ui_text(dc, idf, UI_TEXT, &L->id_text, wid, DT_SINGLELINE | DT_VCENTER);
     if (g_app.id_copied) {
         ui_text(dc, F->small, UI_SUCCESS, &L->ips_text, L"ID copiado para a área de transferência.",
                 DT_WORDBREAK);
@@ -938,17 +1067,14 @@ static void main_paint(HWND hwnd)
             L"Abre escondido na bandeja (perto do relógio) quando você entra no Windows.",
             DT_WORDBREAK);
 
-    RECT lock = { L->footer.left, L->footer.top, L->footer.left + S(18), L->footer.bottom };
-    ui_text(dc, F->icon, UI_MUTED, &lock, L"\xE72E", DT_SINGLELINE | DT_VCENTER);   /* cadeado */
-    RECT ft = L->footer;
-    ft.left += S(22);
-    ui_text(dc, F->small, UI_MUTED, &ft, L"Conexões criptografadas (TLS 1.3)", DT_SINGLELINE | DT_VCENTER);
+    paint_relay_footer(dc);
 
     /* --- Conectar --- */
     ui_text(dc, F->title, UI_TEXT, &L->conn_title, L"Controlar outro computador",
             DT_SINGLELINE | DT_VCENTER);
     ui_text(dc, F->small, UI_MUTED, &L->conn_sub,
-            L"Digite o IP que aparece no RDesk do outro computador.", DT_SINGLELINE | DT_VCENTER);
+            L"Digite o ID (pela internet) ou o IP (mesma rede) do outro computador.",
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     paint_frame(dc, &L->frame_ip, g_app.edit_ip);
     paint_frame(dc, &L->frame_pw, g_app.edit_pw);
 
@@ -1038,7 +1164,12 @@ static void draw_recent_item(const DRAWITEMSTRUCT *dis)
     utf8_to_wide(e->id, id, RD_ID_STR_SIZE);
     /* Com apelido: o apelido é o título e o IP desce para a 2ª linha. */
     const size_t cap = sizeof sub / sizeof sub[0];
-    if (label[0] != L'\0' && id[0] != L'\0') {
+    const bool by_id = strcmp(e->host, e->id) == 0;   /* conectado pelo ID (via servidor) */
+    if (by_id && label[0] != L'\0') {
+        swprintf(sub, cap, L"%ls  ·  pela internet", host);
+    } else if (by_id) {
+        swprintf(sub, cap, L"Pela internet (via servidor)");
+    } else if (label[0] != L'\0' && id[0] != L'\0') {
         swprintf(sub, cap, L"%ls  ·  ID %ls", host, id);
     } else if (label[0] != L'\0') {
         swprintf(sub, cap, L"%ls", host);
@@ -1238,7 +1369,7 @@ static void main_create_controls(HWND hwnd)
     swprintf(g_app.ips, sizeof g_app.ips / sizeof g_app.ips[0], L"Endereço deste PC:  %ls", ips);
 
     /* A ordem de criação é a ordem do Tab: primeiro o que mais se usa. */
-    g_app.edit_ip = make_edit(hwnd, ID_EDIT_IP, 0, L"IP do outro PC (ex.: 192.168.1.20)");
+    g_app.edit_ip = make_edit(hwnd, ID_EDIT_IP, 0, L"ID ou IP do outro PC");
     g_app.edit_pw = make_edit(hwnd, ID_EDIT_CONN_PW, ES_PASSWORD,
                               L"Senha de acesso (opcional)");
     SendMessageW(g_app.edit_pw, EM_LIMITTEXT, RD_MAX_PASSWORD / 4, 0);
@@ -1253,6 +1384,9 @@ static void main_create_controls(HWND hwnd)
     g_app.btn_copy = ui_button_create(hwnd, g_app.inst, ID_BTN_COPY, UI_BTN_ICON, L"Copiar ID",
                                       g_app.fonts.icon, UI_CARD);
     ui_button_set_glyph(g_app.btn_copy, 0xE8C8);
+    g_app.btn_server = ui_button_create(hwnd, g_app.inst, ID_BTN_SERVER, UI_BTN_ICON,
+                                        L"Configurar servidor", g_app.fonts.icon, UI_CARD);
+    ui_button_set_glyph(g_app.btn_server, 0xE713);   /* engrenagem */
     g_app.btn_end = ui_button_create(hwnd, g_app.inst, ID_BTN_END, UI_BTN_DANGER, L"Encerrar sessão",
                                      g_app.fonts.body_bold, RGB(254, 242, 242));
     g_app.tog_ua = ui_button_create(hwnd, g_app.inst, ID_CHK_UNATTENDED, UI_BTN_TOGGLE,
@@ -1507,12 +1641,158 @@ static void main_set_status(status_kind kind, const wchar_t *title, const wchar_
 
 static const wchar_t READY_TITLE[] = L"Pronto para receber conexões";
 static const wchar_t READY_DETAIL[] =
-    L"Passe o endereço acima para quem vai acessar e confira o ID quando ele pedir.";
+    L"Quem vai acessar digita o seu ID (pela internet) ou o endereço acima (mesma rede).";
 
 static void main_set_session(bool active)
 {
     g_app.session_active = active;
     main_layout();   /* a caixa de status muda de tamanho (botão "Encerrar sessão") */
+}
+
+/* --- Servidor de encontro (M4) ------------------------------------------------
+ * Configuração em %LOCALAPPDATA%\RDesk\server.txt: uma linha "host" ou
+ * "host:porta". Sem arquivo (padrão) = só rede local: o RDesk não conversa
+ * com nenhum servidor sem a pessoa configurar. */
+
+/* "relay.exemplo.com:47080" -> host + porta (porta padrão se omitida).
+ * Texto vazio é válido (= desligado). */
+static bool parse_server(const char *in, char host[256], uint16_t *port)
+{
+    while (*in == ' ' || *in == '\t') {
+        in++;
+    }
+    size_t n = strlen(in);
+    while (n > 0 && (in[n - 1] == ' ' || in[n - 1] == '\t' || in[n - 1] == '\r' || in[n - 1] == '\n')) {
+        n--;
+    }
+    if (n >= 256) {
+        return false;
+    }
+    *port = RD_RELAY_PORT;
+    const char *colon = memchr(in, ':', n);
+    size_t host_len = n;
+    if (colon != NULL) {
+        host_len = (size_t)(colon - in);
+        unsigned long p = 0;
+        size_t digits = 0;
+        for (const char *c = colon + 1; c < in + n; c++, digits++) {
+            if (*c < '0' || *c > '9' || digits >= 5) {
+                return false;   /* outro ':' (IPv6, ainda não suportado aqui) ou lixo */
+            }
+            p = p * 10 + (unsigned long)(*c - '0');
+        }
+        if (digits == 0 || p == 0 || p > 65535) {
+            return false;
+        }
+        *port = (uint16_t)p;
+    }
+    for (size_t i = 0; i < host_len; i++) {
+        if ((unsigned char)in[i] <= ' ' || (unsigned char)in[i] > '~') {
+            return false;   /* nome de servidor: ASCII sem espaços */
+        }
+    }
+    memcpy(host, in, host_len);
+    host[host_len] = '\0';
+    return colon == NULL || host_len > 0;
+}
+
+/* Liga/desliga o plantão conforme a configuração atual. Pode demorar até
+ * ~5 s ao trocar de servidor (espera o agente antigo terminar). */
+static void relay_apply(void)
+{
+    g_app.relay = g_app.relay_host[0] != '\0' ? RELAY_CONNECTING : RELAY_UNSET;
+    InvalidateRect(g_app.main, &g_app.lay.footer, FALSE);
+    if (g_app.host == NULL) {
+        return;
+    }
+    HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+    rd_err err = rd_host_set_relay(g_app.host, g_app.relay_host, g_app.relay_port);
+    SetCursor(old);
+    if (err != RD_OK) {
+        g_app.relay = RELAY_OFFLINE;
+        g_app.relay_err = err;
+    }
+}
+
+static void relay_load(void)
+{
+    uint8_t *text = NULL;
+    size_t len = 0;
+    char line[300] = "";
+    if (rd_fs_read_file(g_app.server_path, sizeof line - 1, &text, &len) == RD_OK) {
+        memcpy(line, text, len);
+        line[len] = '\0';
+        char *nl = strchr(line, '\n');
+        if (nl != NULL) {
+            *nl = '\0';
+        }
+    }
+    free(text);
+    if (!parse_server(line, g_app.relay_host, &g_app.relay_port)) {
+        g_app.relay_host[0] = '\0';   /* arquivo estragado: fica só na rede local */
+    }
+}
+
+static INT_PTR CALLBACK server_dialog_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)lp;
+    if (msg == WM_INITDIALOG) {
+        wchar_t cur[300] = L"";
+        if (g_app.relay_host[0] != '\0') {
+            wchar_t host[256];
+            utf8_to_wide(g_app.relay_host, host, 256);
+            if (g_app.relay_port == RD_RELAY_PORT) {
+                swprintf(cur, sizeof cur / sizeof cur[0], L"%ls", host);
+            } else {
+                swprintf(cur, sizeof cur / sizeof cur[0], L"%ls:%u", host, (unsigned)g_app.relay_port);
+            }
+        }
+        SetDlgItemTextW(dlg, IDC_SERVER_EDIT, cur);
+        SendDlgItemMessageW(dlg, IDC_SERVER_EDIT, EM_LIMITTEXT, 255, 0);
+        SendDlgItemMessageW(dlg, IDC_SERVER_EDIT, EM_SETSEL, 0, -1);
+        return TRUE;
+    }
+    if (msg != WM_COMMAND) {
+        return FALSE;
+    }
+    if (LOWORD(wp) == IDCANCEL) {
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    }
+    if (LOWORD(wp) != IDOK) {
+        return FALSE;
+    }
+    wchar_t w[300];
+    char text[300], host[256];
+    uint16_t port = 0;
+    GetDlgItemTextW(dlg, IDC_SERVER_EDIT, w, 300);
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, text, sizeof text, NULL, NULL) == 0 ||
+        !parse_server(text, host, &port)) {
+        MessageBoxW(dlg, L"Endereço inválido. Use algo como 192.168.1.10, relay.exemplo.com ou "
+                    L"relay.exemplo.com:47080.", L"RDesk", MB_OK | MB_ICONWARNING);
+        return TRUE;
+    }
+    char line[300];
+    int len = host[0] == '\0' ? 0
+            : port == RD_RELAY_PORT ? snprintf(line, sizeof line, "%s\n", host)
+                                    : snprintf(line, sizeof line, "%s:%u\n", host, (unsigned)port);
+    rd_err err = len > 0 ? rd_fs_write_file(g_app.server_path, line, (size_t)len)
+                         : rd_fs_remove(g_app.server_path);
+    if (err != RD_OK) {
+        MessageBoxW(dlg, L"Não foi possível salvar a configuração.", L"RDesk", MB_OK | MB_ICONERROR);
+        return TRUE;
+    }
+    memcpy(g_app.relay_host, host, sizeof g_app.relay_host);
+    g_app.relay_port = port;
+    EndDialog(dlg, IDOK);
+    return TRUE;
+}
+
+static void main_configure_server(void)
+{
+    if (DialogBoxParamW(g_app.inst, MAKEINTRESOURCEW(IDD_SERVER), g_app.main, server_dialog_proc, 0) == IDOK) {
+        relay_apply();
+    }
 }
 
 static void main_on_host_event(host_note *n)
@@ -1566,6 +1846,13 @@ static void main_on_host_event(host_note *n)
         tray_notify(L"Tentativa de acesso com senha errada", text, true);
         break;
     }
+    case RD_HOST_RELAY_STATUS:
+        if (g_app.relay_host[0] != '\0') {   /* aviso atrasado de um servidor já desligado: ignora */
+            g_app.relay = n->err == RD_OK ? RELAY_ONLINE : RELAY_OFFLINE;
+            g_app.relay_err = n->err;
+            InvalidateRect(g_app.main, &g_app.lay.footer, FALSE);
+        }
+        break;
     default:
         break;
     }
@@ -1678,6 +1965,9 @@ static void main_on_command(HWND hwnd, WPARAM wp)
         break;
     case ID_BTN_COPY:
         main_copy_id();
+        break;
+    case ID_BTN_SERVER:
+        main_configure_server();
         break;
     case ID_BTN_CONNECT:
     case IDOK:   /* Enter em qualquer campo */
@@ -1900,6 +2190,9 @@ static bool app_load_identity(void)
     }
 
     /* Conexões recentes: sem arquivo = lista vazia (primeira execução). */
+    snprintf(g_app.server_path, sizeof g_app.server_path, "%s\\server.txt", dir);
+    relay_load();
+
     snprintf(g_app.recent_path, sizeof g_app.recent_path, "%s\\recent.txt", dir);
     uint8_t *text = NULL;
     size_t len = 0;
@@ -1982,11 +2275,18 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     if (err == RD_OK) {
         main_set_status(ST_READY, READY_TITLE, READY_DETAIL);
     } else if (err == RD_ERR_BUSY) {
+        /* Porta da rede local ocupada (ex.: outro RDesk aberto): ainda dá para
+         * receber conexões pelo servidor, se houver um configurado. */
+        rd_host_start(0, g_app.identity, &cb, &g_app.host);
         main_set_status(ST_WARN, L"Porta 47070 em uso",
-                        L"Outro RDesk aberto? Este PC não receberá conexões, mas ainda pode controlar outros.");
+                        g_app.relay_host[0] != '\0'
+                            ? L"Outro RDesk aberto? Pela rede local não dá, mas este PC continua "
+                              L"acessível pelo ID (servidor)."
+                            : L"Outro RDesk aberto? Este PC não receberá conexões, mas ainda pode controlar outros.");
     } else {
         main_set_status(ST_OFF, L"Não recebe conexões", L"Não foi possível abrir a porta 47070 neste PC.");
     }
+    relay_apply();   /* plantão no servidor, se configurado (padrão: não) */
 
     main_update_ua_controls();
     if (start_in_tray) {

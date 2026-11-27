@@ -36,6 +36,47 @@ void rd_fp_to_id(const uint8_t fp[RD_FP_SIZE], char out[RD_ID_STR_SIZE])
     out[o] = '\0';
 }
 
+bool rd_id_normalize(const char *in, char out[RD_ID_STR_SIZE])
+{
+    if (in == NULL) {
+        return false;
+    }
+    char sym[16];
+    size_t n = 0;
+    for (const char *p = in; *p != '\0'; p++) {
+        char c = *p;
+        if (c == '-' || c == ' ' || c == '\t') {
+            continue;
+        }
+        if (c >= 'a' && c <= 'z') {
+            c = (char)(c - 'a' + 'A');
+        }
+        /* Letras que o alfabeto não usa, trocadas pelo que a pessoa quis dizer. */
+        if (c == 'O') {
+            c = '0';
+        } else if (c == 'I' || c == 'L') {
+            c = '1';
+        }
+        bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z' && c != 'U');
+        if (!ok || n == sizeof sym) {
+            return false;   /* caractere inválido (ex.: '.' de um IP) ou longo demais: não é um ID */
+        }
+        sym[n++] = c;
+    }
+    if (n != sizeof sym) {
+        return false;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        out[o++] = sym[i];
+        if (i % 4 == 3 && i != n - 1) {
+            out[o++] = '-';
+        }
+    }
+    out[o] = '\0';
+    return true;
+}
+
 rd_err rd_known_hosts_create(rd_known_hosts **out)
 {
     if (out == NULL) {

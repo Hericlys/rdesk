@@ -51,6 +51,18 @@ typedef struct rd_viewer rd_viewer;
  */
 rd_err rd_viewer_start(const char *host, uint16_t port, const rd_identity *id,
                        const char *password, const rd_viewer_callbacks *cb, rd_viewer **out);
+
+/*
+ * Igual, mas pela internet: conecta no servidor de encontro `relay` e pede o
+ * PC `target_id` (aceita o ID como a pessoa digitou: minúsculas, sem hífen).
+ * O ID do host é conferido AUTOMATICAMENTE contra a chave dele (o callback
+ * `verify` não é chamado: a pessoa já disse qual ID quer). Erros extras no
+ * RD_VIEWER_CLOSED: RD_ERR_OFFLINE (o PC não está online no servidor),
+ * RD_ERR_TIMEOUT (não atendeu), RD_ERR_UNREACHABLE/RD_ERR_NOT_FOUND (servidor).
+ */
+rd_err rd_viewer_start_relay(const char *relay, uint16_t relay_port, const char *target_id,
+                             const rd_identity *id, const char *password,
+                             const rd_viewer_callbacks *cb, rd_viewer **out);
 /* Desconecta, espera a thread de rede e libera tudo; escreve NULL em *viewer.
  * Depois do retorno, nenhum callback é chamado. */
 void rd_viewer_stop(rd_viewer **viewer);
