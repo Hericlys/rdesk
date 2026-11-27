@@ -160,8 +160,8 @@ Onde ficam os dados
 Limitações conhecidas desta versão de teste
 -------------------------------------------
 - Pela internet só com o servidor (rd_server) rodando num lugar que os dois
-  PCs alcancem. Por enquanto ele roda no Windows; a versão para a máquina
-  virtual Linux vem na próxima etapa.
+  PCs alcancem (Windows ou Linux; para o Linux veja deploy/linux/LEIA-ME.md
+  no repositório).
 - Janelas executadas como administrador (Gerenciador de Tarefas, UAC)
   não recebem mouse/teclado, e a tela do UAC/bloqueio não é transmitida.
   Isso exige o serviço do Windows (M5).

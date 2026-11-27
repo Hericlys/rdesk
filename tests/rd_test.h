@@ -50,8 +50,9 @@ const rd_test_case *rd_tests_trust(size_t *count);
 const rd_test_case *rd_tests_recent(size_t *count);
 const rd_test_case *rd_tests_relay(size_t *count);
 const rd_test_case *rd_tests_color(size_t *count);
+const rd_test_case *rd_tests_crypto(size_t *count);    /* identidade + TLS */
+const rd_test_case *rd_tests_server(size_t *count);    /* servidor de encontro sem a sessão */
 #ifdef _WIN32
-const rd_test_case *rd_tests_crypto(size_t *count);    /* identidade + TLS: só Windows por ora */
 const rd_test_case *rd_tests_video(size_t *count);     /* captura + H.264: só Windows */
 const rd_test_case *rd_tests_session(size_t *count);   /* integração: só Windows por ora */
 #endif

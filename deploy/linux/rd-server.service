@@ -1,0 +1,71 @@
+# Serviço systemd do servidor de encontro/retransmissão do RDesk.
+#
+# Instalação: ver deploy/linux/LEIA-ME.md
+#   sudo install -m 0644 rd-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now rd-server
+#
+# O servidor só repassa bytes já cifrados (TLS de ponta a ponta entre os PCs),
+# mas mesmo assim roda com o MÍNIMO de privilégios: se um dia houver uma falha
+# no código, quem a explorar fica preso numa caixa sem acesso ao sistema.
+
+[Unit]
+Description=RDesk - servidor de encontro e retransmissao
+Documentation=https://github.com/Hericlys/rdesk
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rd_server --port 47080 --identity /var/lib/rd-server/identity.bin
+
+# Usuário criado pelo systemd na hora (DynamicUser): sem login, sem senha,
+# sem pasta pessoal. StateDirectory cria /var/lib/rd-server (dono = esse
+# usuário, permissão 0700): é onde fica a chave do servidor, que persiste
+# entre reinícios e atualizações. UMask 0077: tudo que ele criar é privado.
+DynamicUser=yes
+StateDirectory=rd-server
+StateDirectoryMode=0700
+UMask=0077
+
+# Caiu? Volta sozinho em 2 s. Ctrl+C/stop manda SIGTERM, que o rd_server
+# trata desligando com calma (fecha as conexões antes de sair).
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+# Limites: cada PC online = 1 conexão + 1 thread; cada sessão = 2 conexões
+# + 2 threads. O padrão (1024 arquivos abertos) seria pouco para um servidor.
+LimitNOFILE=65536
+TasksMax=8192
+
+# --- Caixa de areia (sandbox) ---------------------------------------------
+# Porta 47080 > 1024: não precisa de nenhuma "capability" de root.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+# Sistema de arquivos todo somente leitura, exceto o StateDirectory.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+# Só sockets de rede IPv4/IPv6 (AF_UNIX para o log do systemd).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

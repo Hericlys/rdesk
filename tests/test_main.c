@@ -3,11 +3,11 @@
 
 #include "rd_test.h"
 
-#ifdef _WIN32
-#include <windows.h>
-
 #include "rd/crypto/crypto.h"
 #include "rd/platform/net.h"
+
+#ifdef _WIN32
+#include <windows.h>
 #endif
 
 typedef const rd_test_case *(*rd_suite_fn)(size_t *count);
@@ -28,8 +28,9 @@ static const rd_suite SUITES[] = {
     { "color", rd_tests_color },
     { "recent", rd_tests_recent },
     { "relay", rd_tests_relay },
+    { "crypto", rd_tests_crypto },
+    { "server", rd_tests_server },
 #ifdef _WIN32
-    { "crypto",  rd_tests_crypto  },
     { "video",   rd_tests_video   },
     { "session", rd_tests_session },
 #endif
@@ -42,12 +43,12 @@ int main(int argc, char **argv)
 #ifdef _WIN32
     /* Mesmo modo de DPI do rdesk.exe (manifesto): captura em resolução real. */
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#endif
     /* Inicialização global uma vez por processo (como a app faz no WinMain). */
     if (rd_net_init() != RD_OK || rd_crypto_init() != RD_OK) {
         fprintf(stderr, "falha ao inicializar rede/cripto\n");
         return 2;
     }
-#endif
     const char *only = argc > 1 ? argv[1] : NULL;
     int failed_tests = 0;
     int total = 0;
@@ -69,10 +70,8 @@ int main(int argc, char **argv)
         }
     }
 
-#ifdef _WIN32
     rd_crypto_cleanup();
     rd_net_cleanup();
-#endif
     if (total == 0) {
         fprintf(stderr, "nenhum teste encontrado para '%s'\n", only ? only : "");
         return 2;

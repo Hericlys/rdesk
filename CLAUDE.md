@@ -42,10 +42,16 @@ com GDI+ flat API, `tray.c` = bandeja). Conexões recentes: lógica em `core/his
 Servidor de encontro/relay (M4a): protocolo `include/rd/proto/relay.h` (core), servidor
 `src/server/server.c` (lib `rd_server_lib`) + `apps/rd_server/main.c` (exe `rd_server`, porta 47080),
 cliente `src/session/relay_client.c`. App: ID digitado = via servidor; IP = rede local; endereço do
-servidor em `%LOCALAPPDATA%\RDesk\server.txt` (sem arquivo = só rede local). Por enquanto o
-servidor só compila no Windows (falta a plataforma POSIX). Testes `session.relay_*` sobem um
-servidor real em 127.0.0.1:47124. No Windows não confie em `shutdown` para acordar um `recv`
-bloqueante: espere com `rd_net_wait` (select) em fatias.
+servidor em `%LOCALAPPDATA%\RDesk\server.txt` (sem arquivo = só rede local). Testes
+`session.relay_*` sobem um servidor real em 127.0.0.1:47124. No Windows não confie em `shutdown`
+para acordar um `recv` bloqueante: espere com `rd_net_wait` (select) em fatias.
+Servidor no Linux: `src/platform/posix/` (net com poll + MSG_NOSIGNAL, fs com arquivos 0600,
+secret = só permissão de arquivo) compila core+crypto+`rd_relay_client`+`rd_server` (a sessão e
+a UI seguem só Windows). No WSL: `PATH=$HOME/.local/bin:$PATH` (cmake/ninja via uv), presets
+`linux-debug`, `linux-asan`, `tsan`, `linux-release` (gcc); a suíte `server` (porta 47125) testa
+o servidor sem a sessão e roda com TSan (o ctest usa `setarch -R`: o TSan do gcc 13 não aceita
+o ASLR do kernel novo). No Linux não fixe SO_SNDBUF/SO_RCVBUF: desliga o auto-ajuste e limita a
+~208 KB. Deploy: `deploy/linux/` (unit systemd com sandbox + LEIA-ME); VM em 10.100.39.48.
 `third_party/mbedtls` é código de terceiros vendorizado (3.6 LTS): não editar; ajustes de
 configuração ficam em `third_party/mbedtls_config/`.
 Variáveis de diagnóstico (M3): `RDESK_CAPTURE=gdi` (força GDI), `RDESK_H264_SW=1` (força encoder

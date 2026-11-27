@@ -34,8 +34,13 @@ static void test_identity_generate(rd_test_ctx *ctx)
 
 static void temp_path(char *out, size_t cap, const char *name)
 {
+#ifdef _WIN32
     const char *tmp = getenv("TEMP");
     snprintf(out, cap, "%s\\%s", tmp ? tmp : ".", name);
+#else
+    const char *tmp = getenv("TMPDIR");
+    snprintf(out, cap, "%s/%s", tmp ? tmp : "/tmp", name);
+#endif
 }
 
 static void test_identity_persist(rd_test_ctx *ctx)

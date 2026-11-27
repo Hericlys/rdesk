@@ -76,50 +76,67 @@ if(WIN32)
     target_link_libraries(rd_platform PUBLIC ws2_32 cabinet gdi32 user32 crypt32
                           d3d11 dxgi dxguid mfuuid strmiids ole32 oleaut32 uuid)
 else()
-    add_library(rd_platform STATIC src/platform/posix/thread_posix.c)
+    # Linux/POSIX: só o necessário para o servidor (rede, threads, arquivos,
+    # chave). Captura de tela, input e vídeo continuam só no Windows.
+    add_library(rd_platform STATIC
+        src/platform/posix/thread_posix.c
+        src/platform/posix/net_posix.c
+        src/platform/posix/fs_posix.c
+        src/platform/posix/secret_posix.c
+    )
     find_package(Threads REQUIRED)
     target_link_libraries(rd_platform PUBLIC Threads::Threads)
 endif()
 target_link_libraries(rd_platform PUBLIC rd_core)
 rd_target_defaults(rd_platform)
 
-# Camadas 2b, 3 e 4: por enquanto sÃ³ existe implementaÃ§Ã£o de
-# captura/input/rede/arquivos para Windows.
-if(WIN32)
-    # --- Camada 2b: criptografia (TLS 1.3 + identidade) -------------------
-    # Ãšnico lugar que conhece o mbedTLS (PRIVATE): a sessÃ£o sÃ³ vÃª tipos opacos.
-    add_library(rd_crypto STATIC
-        src/crypto/crypto.c
-        src/crypto/identity.c
-        src/crypto/tls.c
-        src/crypto/password.c
-    )
-    target_link_libraries(rd_crypto PUBLIC rd_platform PRIVATE rd_mbedtls)
-    rd_target_defaults(rd_crypto)
+# --- Camada 2b: criptografia (TLS 1.3 + identidade) -----------------------
+# Único lugar que conhece o mbedTLS (PRIVATE): a sessão só vê tipos opacos.
+# Compila em todas as plataformas (o servidor no Linux precisa dele).
+add_library(rd_crypto STATIC
+    src/crypto/crypto.c
+    src/crypto/identity.c
+    src/crypto/tls.c
+    src/crypto/password.c
+)
+target_link_libraries(rd_crypto PUBLIC rd_platform PRIVATE rd_mbedtls)
+rd_target_defaults(rd_crypto)
 
+# --- Cliente do servidor de encontro (viewer e plantão do host) ------------
+# Separado da sessão porque só depende de rede + TLS: assim os testes do
+# servidor também rodam no Linux (com TSan), onde a sessão não compila.
+add_library(rd_relay_client STATIC src/session/relay_client.c)
+target_include_directories(rd_relay_client PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/session")
+target_link_libraries(rd_relay_client PUBLIC rd_crypto)
+rd_target_defaults(rd_relay_client)
+
+# --- Servidor de encontro + retransmissão (M4) ----------------------------
+# Biblioteca (para os testes subirem um servidor real em 127.0.0.1) +
+# executável de console. Não depende da sessão nem da UI: só do protocolo
+# (core), da rede (platform) e do TLS do canal de controle (crypto).
+add_library(rd_server_lib STATIC src/server/server.c)
+target_link_libraries(rd_server_lib PUBLIC rd_crypto)
+rd_target_defaults(rd_server_lib)
+add_executable(rd_server apps/rd_server/main.c)
+target_link_libraries(rd_server PRIVATE rd_server_lib)
+rd_target_defaults(rd_server)
+if(WIN32 AND NOT RD_SANITIZE)
+    # Só no Windows: no Linux a glibc estática quebra a resolução de nomes
+    # (getaddrinfo carrega módulos dinâmicos). Lá o binário usa só a libc do
+    # sistema, que existe em qualquer Ubuntu/Debian.
+    target_link_options(rd_server PRIVATE -static)
+endif()
+
+# Camadas 3 e 4: captura, input e vídeo só existem para Windows.
+if(WIN32)
     # --- Camada 3: sessÃ£o (host/viewer, portÃ¡vel sobre as interfaces) -----
     add_library(rd_session STATIC
         src/session/msg_io.c
         src/session/host.c
         src/session/viewer.c
-        src/session/relay_client.c
     )
-    target_link_libraries(rd_session PUBLIC rd_crypto)
+    target_link_libraries(rd_session PUBLIC rd_relay_client)
     rd_target_defaults(rd_session)
-
-    # --- Servidor de encontro + retransmissão (M4) ------------------------
-    # Biblioteca (para os testes subirem um servidor real em 127.0.0.1) +
-    # executável de console. Não depende da sessão nem da UI: só do protocolo
-    # (core), da rede (platform) e do TLS do canal de controle (crypto).
-    add_library(rd_server_lib STATIC src/server/server.c)
-    target_link_libraries(rd_server_lib PUBLIC rd_crypto)
-    rd_target_defaults(rd_server_lib)
-    add_executable(rd_server apps/rd_server/main.c)
-    target_link_libraries(rd_server PRIVATE rd_server_lib)
-    rd_target_defaults(rd_server)
-    if(NOT RD_SANITIZE)
-        target_link_options(rd_server PRIVATE -static)
-    endif()
 
     # --- Camada 4: aplicativo Win32 ---------------------------------------
     add_executable(rdesk WIN32 apps/rdesk/main.c apps/rdesk/tray.c apps/rdesk/ui.c apps/rdesk/rdesk.rc)

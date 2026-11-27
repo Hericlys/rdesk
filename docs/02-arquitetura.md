@@ -146,7 +146,11 @@ testes) + `apps/rd_server/` (executável); cliente em `src/session/relay_client.
   em fatias (`rd_net_wait`) para o stop sempre acordar. Para milhares de sessões o
   próximo passo é epoll/IOCP atrás da mesma interface.
 - Pendente: conferir a chave do servidor (pinning), PROXY protocol atrás de proxy,
-  porta POSIX da plataforma (para rodar no Linux), hole punching (M4b).
+  hole punching (M4b).
+- Linux: `platform/posix/` (sockets com `poll`, que não tem o limite de 1024 descritores do
+  `select`; `MSG_NOSIGNAL` para um cliente caindo não matar o processo com SIGPIPE; arquivos
+  0600). A chave do servidor fica protegida só pela permissão do arquivo (como as chaves do
+  OpenSSH), e o serviço systemd roda como usuário dinâmico numa sandbox (`deploy/linux/`).
 
 ## 5. Segurança (requisito, não extra)
 
