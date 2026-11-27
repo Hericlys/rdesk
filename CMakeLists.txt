@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(rdesk
-    VERSION 0.5.0
+    VERSION 0.6.0
     DESCRIPTION "RDesk - remote desktop in C17"
     LANGUAGES C)
 
@@ -32,6 +32,7 @@ add_library(rd_core STATIC
     src/core/codec/color.c
     src/core/proto/proto.c
     src/core/trust/known_hosts.c
+    src/core/history/recent.c
 )
 target_include_directories(rd_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 rd_target_defaults(rd_core)
@@ -105,12 +106,14 @@ if(WIN32)
     rd_target_defaults(rd_session)
 
     # --- Camada 4: aplicativo Win32 ---------------------------------------
-    add_executable(rdesk WIN32 apps/rdesk/main.c apps/rdesk/tray.c apps/rdesk/rdesk.rc)
+    add_executable(rdesk WIN32 apps/rdesk/main.c apps/rdesk/tray.c apps/rdesk/ui.c apps/rdesk/rdesk.rc)
     target_include_directories(rdesk PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apps/rdesk")
     # UNICODE: as macros do Windows (IDC_ARROW, CreateWindow...) resolvem para
     # as versÃµes wide (UTF-16), que suportam acentos sem depender da code page.
     target_compile_definitions(rdesk PRIVATE UNICODE _UNICODE)
-    target_link_libraries(rdesk PRIVATE rd_session shell32 advapi32)   # bandeja, registro (Run)
+    # shell32: bandeja; advapi32: registro (Run); gdiplus: bordas suaves; comctl32: hover dos
+    # botões; dwmapi: cor da barra de título; uxtheme: barra de rolagem moderna.
+    target_link_libraries(rdesk PRIVATE rd_session shell32 advapi32 gdiplus comctl32 dwmapi uxtheme)
     rd_target_defaults(rdesk)
     if(NOT RD_SANITIZE)
         # Linkagem estÃ¡tica: o rdesk.exe roda em outro PC sem DLLs extras

@@ -36,7 +36,9 @@ cmake --preset asan;  cmake --build --preset asan;  ctest --preset asan   # ASan
 Executável distribuível: `cmake --preset release; cmake --build --preset release` → `build/release/rdesk.exe`
 (linkado estático, só depende de DLLs do Windows 10/11; copiar para `dist/`).
 Camadas: `core` (C puro) → `platform` (APIs do SO) → `crypto` (TLS 1.3 + identidade, único que
-conhece o mbedTLS) → `session` (host/viewer) → `apps/rdesk` (UI Win32).
+conhece o mbedTLS) → `session` (host/viewer) → `apps/rdesk` (UI Win32; `ui.c` = desenho owner-draw
+com GDI+ flat API, `tray.c` = bandeja). Conexões recentes: lógica em `core/history/recent.c`
+(sem I/O, testada), arquivo `%LOCALAPPDATA%\RDesk\recent.txt` (nunca guarda senha).
 `third_party/mbedtls` é código de terceiros vendorizado (3.6 LTS): não editar; ajustes de
 configuração ficam em `third_party/mbedtls_config/`.
 Variáveis de diagnóstico (M3): `RDESK_CAPTURE=gdi` (força GDI), `RDESK_H264_SW=1` (força encoder

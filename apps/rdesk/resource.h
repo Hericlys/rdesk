@@ -8,4 +8,8 @@
 #define IDC_PW2        202
 #define IDC_PW_HINT    203
 
+#define IDD_RENAME      210
+#define IDC_RENAME_EDIT 211
+#define IDC_RENAME_HINT 212
+
 #endif /* RDESK_RESOURCE_H */

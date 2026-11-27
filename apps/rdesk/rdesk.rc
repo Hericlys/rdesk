@@ -6,8 +6,8 @@
 1 24 "rdesk.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,5,0,0
- PRODUCTVERSION 0,5,0,0
+ FILEVERSION 0,6,0,0
+ PRODUCTVERSION 0,6,0,0
  FILEOS VOS_NT_WINDOWS32
  FILETYPE VFT_APP
 BEGIN
@@ -17,8 +17,8 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "RDesk - acesso remoto"
             VALUE "ProductName", "RDesk"
-            VALUE "FileVersion", "0.5.0"
-            VALUE "ProductVersion", "0.5.0"
+            VALUE "FileVersion", "0.6.0"
+            VALUE "ProductVersion", "0.6.0"
             VALUE "OriginalFilename", "rdesk.exe"
         END
     END
@@ -43,4 +43,16 @@ BEGIN
     EDITTEXT IDC_PW2, 122, 58, 120, 13, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
     DEFPUSHBUTTON "Salvar", IDOK, 130, 88, 54, 16
     PUSHBUTTON "Cancelar", IDCANCEL, 188, 88, 54, 16
+END
+
+/* Diálogo "Dar um apelido" de uma conexão recente (ex.: "PC do escritório"). */
+IDD_RENAME DIALOGEX 0, 0, 230, 72
+STYLE DS_MODALFRAME | DS_CENTER | DS_SHELLFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "RDesk — apelido da conexão"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "", IDC_RENAME_HINT, 8, 8, 214, 10
+    EDITTEXT IDC_RENAME_EDIT, 8, 22, 214, 13, ES_AUTOHSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "Salvar", IDOK, 110, 48, 54, 16
+    PUSHBUTTON "Cancelar", IDCANCEL, 168, 48, 54, 16
 END

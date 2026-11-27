@@ -1,5 +1,20 @@
-RDesk 0.5 - teste entre dois PCs Windows 10/11 na mesma rede
+RDesk 0.6 - teste entre dois PCs Windows 10/11 na mesma rede
 =====================================================================
+
+Novo na 0.6: VISUAL NOVO + CONEXÕES RECENTES
+--------------------------------------------
+- Janela redesenhada: à esquerda "Este computador" (seu ID, endereço,
+  situação, opções); à direita "Controlar outro computador".
+- Botão ao lado do ID copia o ID para a área de transferência.
+- A caixa colorida mostra a situação: verde = pronto para receber
+  conexões; amarelo = atenção (porta em uso, senha errada recebida);
+  VERMELHO = este PC está sendo controlado, com o botão "Encerrar sessão".
+- As opções agora são chaves liga/desliga (como no celular).
+- CONEXÕES RECENTES: todo PC que você controlar com sucesso entra na lista.
+    * 1 clique: preenche o IP;  2 cliques: conecta.
+    * Botão direito: Conectar / Dar um apelido… / Remover da lista.
+      (tecla Delete também remove)
+    * A lista guarda endereço, ID e apelido. A SENHA NÃO É GUARDADA.
 
 Novo na 0.5: BANDEJA
 --------------------
@@ -111,6 +126,7 @@ Onde ficam os dados
 %LOCALAPPDATA%\RDesk\identity.bin     chave deste PC (protegida pelo
                                        Windows: só abre neste usuário/PC)
 %LOCALAPPDATA%\RDesk\known_hosts.txt  IDs já confirmados por você
+%LOCALAPPDATA%\RDesk\recent.txt       conexões recentes (sem senhas)
 
 Limitações conhecidas desta versão de teste
 -------------------------------------------
